@@ -53,7 +53,7 @@ end
 
 local function request(path, params, method, body, anonymous)
   if not base then error("Сначала укажите адрес сервера Jellyfin в настройках.", 0) end
-  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.4"'
+  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.5"'
   if not anonymous then
     if not session then error("Подключите Jellyfin по коду в настройках плагина.", 0) end
     auth = auth .. ', Token="' .. session.token .. '"'
@@ -250,25 +250,42 @@ end
 local function refresh_artists()
   if not session or jarvis.settings.artist_commands == false then return end
   refresh_at = jarvis.now() + 60000
-  local index = {names={}, spoken={}}
+  local index = {names={}, spoken={}, first={}}
   local function add(bucket, key, artist)
     local prev = bucket[key]
     if prev == nil then bucket[key] = artist
     elseif prev and prev.ID ~= artist.ID then bucket[key] = false end
   end
-  local artists = groups("artist")
+  local artists, total = groups("artist")
   for _, artist in ipairs(artists) do
     local title = jarvis.norm(artist.Title)
     add(index.names, title, artist)
     if title:find("[a-z]") then add(index.spoken, spoken_key(title), artist) end
+    -- Only a complete first word, never an arbitrary substring. Count collisions
+    -- across both scripts, including single-word names and pronunciation variants.
+    if #artists == total then
+      local first = title:match("^%S+")
+      if first then
+        local key = spoken_key(first)
+        if #key >= 5 then add(index.first, key, artist) end
+      end
+    end
   end
   artist_index = index
   refresh_at = jarvis.now() + 600000
 end
 
 local reserved = {}
-for token in ("свет лампу лампы люстру подсветку вытяжку розетку телевизор таймер будильник алису яндекс радио музыку ютуб youtube"):gmatch("%S+") do
+for token in ("свет лампу лампы люстру подсветку вытяжку розетку телевизор таймер будильник алису яндекс радио музыку ютуб youtube колонку пылесос вентилятор кондиционер обогреватель чайник компьютер телефон плейлист альбом трек песню"):gmatch("%S+") do
   reserved[token] = true
+end
+
+local function short_artist(q)
+  if not artist_index or jarvis.settings.artist_commands == false or reserved[q] or q:find("%s") then return end
+  local artist = artist_index.first[spoken_key(q)]
+  if not artist then return artist end
+  local first = jarvis.norm(artist.Title):match("^([a-z]+) ")
+  if first and #first >= 5 and (q == first or q:find("[\208\209]")) then return artist end
 end
 
 local function command_artist(text)
@@ -293,8 +310,9 @@ local function command_artist(text)
   if literal ~= nil then return literal end
   if q:find("[\208\209]") then
     local key = spoken_key(q)
-    if #key >= 5 then return artist_index.spoken[key] end
+    if #key >= 5 and artist_index.spoken[key] ~= nil then return artist_index.spoken[key] end
   end
+  return short_artist(q)
 end
 
 local function resolve_group(kind, q, explicit)
@@ -315,6 +333,10 @@ local function resolve_group(kind, q, explicit)
       end
       if candidate then return candidate end
     end
+  end
+  if kind == "artist" then
+    local shortened = short_artist(q)
+    if shortened ~= nil then return shortened end
   end
   if explicit then return match end
 end
@@ -372,7 +394,8 @@ local function select_tracks(op, a)
     return tracks({sortBy="Random"}, 40)
   end
   local kind = op == "play_playlist" and "playlist" or op == "play_album" and "album" or nil
-  q = q:gsub("^включи ", ""):gsub("^поставь ", ""):gsub("^музыку группы ", "группу ")
+  q = q:gsub("^включи ", ""):gsub("^поставь ", ""):gsub("^запусти ", "")
+       :gsub("^музыку группы ", "группу "):gsub("^песни группы ", "группу "):gsub("^музыку ", "")
   local prefix, rest = q:match("^(%S+) (.+)$")
   local explicit = ({["альбом"]="album", ["исполнителя"]="artist", ["группу"]="artist",
     ["исполнитель"]="artist", ["группа"]="artist", ["группы"]="artist",
@@ -585,11 +608,11 @@ local function configure()
 end
 
 local function command(text)
-  local artist = command_artist(text)
-  if not artist then return nil end
-  local ok = pcall(play, "play", {id=artist.ID})
-  if not ok then return "Не удалось включить исполнителя в Jellyfin. Проверьте подключение." end
-  return "Включаю " .. artist.Title .. "."
+  -- Returning nil lets the smart-home shortcut forward a partial name to Alice.
+  -- Starting audio here bypasses the player switch in YaJarvis 0.11.9 chat.
+  -- Let the assistant call play_music, which stops the previous source first.
+  if command_artist(text) then return {passthrough=true} end
+  return nil
 end
 
 local function panel_action(req)
@@ -605,7 +628,7 @@ local function panel_action(req)
   if not artist then return {message="Плагин пропустит эту фразу. Дальше её обработает Джарвис."} end
   local ok, items, total = pcall(group_tracks, artist.ID, 1)
   if not ok or #items == 0 then return {message="У исполнителя нет доступных треков. Проверьте Jellyfin."} end
-  return {message="Быстрая команда Jellyfin. Исполнитель — " .. artist.Title .. ". Треков — " .. total .. "."}
+  return {message="В Jellyfin найден исполнитель " .. artist.Title .. ". Треков — " .. total .. ". Команду получит ассистент. Для запуска выберите Jellyfin основным источником или назовите сервис."}
 end
 
 return {

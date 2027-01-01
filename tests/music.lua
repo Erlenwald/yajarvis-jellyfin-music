@@ -141,7 +141,7 @@ tick()
 assert(not music("state").active)
 
 -- One artist, a self-titled album, and unrelated or ambiguous voice input.
-local ambiguous, requests = false, 0
+local ambiguous, requests, incomplete = false, 0, false
 jarvis.fetch=function(url, opts)
   requests=requests+1
   assert(not url:find("рисин",1,true) or url:find("searchTerm=",1,true))
@@ -152,9 +152,13 @@ jarvis.fetch=function(url, opts)
     return rows{}
   end
   if url:find("/Artists",1,true) then
-    local options={{Id=guid(6),Name="Rising Alexandria"},{Id=guid(9),Name="свет"}}
+    local options={{Id=guid(6),Name="Rising Alexandria"},{Id=guid(9),Name="свет"},
+      {Id=guid(10),Name="Radio Noise"},{Id=guid(11),Name="Sky Light"},
+      {Id=guid(12),Name="Northern Lights"},{Id=guid(13),Name="Northern Wind"}}
     if ambiguous then options[2]={Id=guid(8),Name="Risin Aleksandria"} end
-    return rows(options)
+    local result=rows(options)
+    if incomplete then result.body.TotalRecordCount=320 end
+    return result
   end
   if url:find("includeItemTypes=MusicAlbum",1,true) then
     return rows{{Id=guid(7),Name="Rising Alexandria"}}
@@ -168,24 +172,42 @@ tick()
 local calls=requests
 for _,other in ipairs({"включи свет","включи свет на кухне","выключи рисинг александрию",
      "включи таймер","поставь будильник","включи рисинг александрию на ютубе",
-     "поставь яндекс музыку","кто такие рисинг александрия","включи рисинг","стоп"}) do
+     "поставь яндекс музыку","кто такие рисинг александрия","включи рис","включи risin",
+     "включи радио","включи sky","включи northern","включи рисинг на кухне","стоп"}) do
   assert(plugin.command(other)==nil,other)
 end
 assert(requests==calls and generation==no_audio)
 local test=plugin.panel_action{action="test-phrase",step="phrase",value=phrase}
 assert(test.message:find("Rising Alexandria") and test.message:find("3") and generation==no_audio)
 for _,cmd in ipairs({phrase,"включи рисин александрию","поставь группу Rising Alexandria",
+                     "включи рисинг","включи рисин","включи Rising",
                      "включи рисинг александрию в Jellyfin",
                      "джарвис включи рисинг александрия из джеллифин"}) do
-  local count=generation
-  assert(plugin.command(cmd):find("Rising Alexandria"))
-  assert(generation==count+1 and music("snapshot").queue==2)
-  music("stop")
+  local count, network=generation, requests
+  assert(plugin.command(cmd).passthrough==true,cmd)
+  assert(generation==count and network==requests and not music("state").active)
 end
+-- A partial transcript and the final one must not start two separate streams.
+-- The host selects the player, then issues exactly one music operation.
+local count = generation
+assert(plugin.command("включи rising").passthrough and plugin.command(phrase).passthrough)
+assert(generation==count)
+assert(music("play",{query="рисинг"}).ID==guid(1))
+assert(generation==count+1 and music("snapshot").queue==2)
+assert(plugin.command(phrase).passthrough and generation==count+1)
+music("stop")
+incomplete=true
+plugin.configure()
+tick()
+assert(plugin.command("включи rising")==nil and plugin.command(phrase).passthrough)
+incomplete=false
+plugin.configure()
+tick()
 jarvis.settings.artist_commands=false
-assert(plugin.command(phrase)==nil)
+assert(plugin.command(phrase)==nil and plugin.command("включи rising")==nil)
 jarvis.settings.artist_commands=true
 for _,q in ipairs({"рисин александрию", "включи рисин александрия", "группу рисинг александрию",
+                   "Rising", "рисинг", "поставь музыку группы рисинг", "запусти песни группы Rising",
                    "рисинг александрия из джеллифин", "Rising Alexandria"}) do
   assert(#music("search",{query=q}).items==3,q)
   assert(music("play",{query=q}).ID==guid(1),q)
@@ -200,6 +222,8 @@ ambiguous=true
 plugin.configure()
 tick()
 assert(plugin.command(phrase)==nil)
+assert(plugin.command("включи рисинг")==nil)
+music("play",{query="рисинг"},true)
 music("play",{query="рисин александрия"},true)
 assert(before==generation)
 music("stop")
