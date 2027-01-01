@@ -1,0 +1,218 @@
+-- Standalone contract tests. From the project root run: lua tests/music.lua
+local storage, tick, audio, generation = {}, nil, {}, 0
+local confirmed, expired, disconnected = false, false, false
+local function guid(i) return string.format("%032x",i) end
+local function item(i)
+  return {Type="Audio",Id=guid(i),Name="Track "..i,Artists={"Artist"},Album="Album",RunTimeTicks=600000000}
+end
+local function fetch(url, opts)
+  if disconnected then error("untrusted detail") end
+  local path = url:match("^http://example.test/base([^?]+)")
+  local function ok(body) return {ok=true,status=200,body=body} end
+  if path == "/QuickConnect/Initiate" then return ok{Code="123456",Secret="mocksecret"} end
+  if path == "/QuickConnect/Connect" then return ok{Authenticated=confirmed} end
+  if path == "/Users/AuthenticateWithQuickConnect" then
+    assert(opts.body=="mocksecret")
+    return ok{AccessToken="mocktoken",User={Id=guid(20)}}
+  end
+  assert(opts.headers.Authorization:find("mocktoken",1,true))
+  if expired then return {ok=false,status=401} end
+  if path == "/Sessions/Logout" then return ok{} end
+  if path == "/Items/"..guid(1) then return ok(item(1)) end
+  if path == "/Items" then
+    if url:find("searchTerm=missing",1,true) then return ok{Items={}} end
+    return ok{Items={item(1),item(2),item(3)},TotalRecordCount=3}
+  end
+  if path == "/Playlists/"..guid(5).."/Items" then
+    local offset=tonumber(url:match("startIndex=(%d+)"))
+    local result={}
+    for i=offset+1,math.min(102,offset+100) do result[#result+1]=item(i) end
+    return ok{Items=result,TotalRecordCount=102}
+  end
+  error("unexpected request")
+end
+local function safe(value)
+  if type(value)=="table" then
+    for _,v in pairs(value) do safe(v) end
+  elseif type(value)=="string" then
+    assert(not value:find("mocktoken") and not value:find("mocksecret") and not value:find("untrusted detail"))
+  end
+end
+jarvis = {
+  settings={server="http://example.test/base/"},
+  fetch=fetch, urlencode=function(s) return (s:gsub(" ","%%20")) end,
+  status=safe, now=function() return 1700000000000 end,
+  norm=function(q) return q:lower() end, random=math.random,
+  json={encode=function(v) return v.Secret end,decode=function(v) if v=="[]" then return {} end return v end},
+  store={get=function(k) return storage[k] end,set=function(k,v) storage[k]=v end},
+  timers={every=function(_,fn) tick=fn end},
+  audio={
+    stop=function() audio={} end,
+    play=function(url,opts)
+      assert(url:match("/stream%.mp3%?") and url:find("api_key=mocktoken",1,true))
+      generation=generation+1
+      audio={generation=generation,pos=0,url=url,duration=opts.duration}
+      return {ok=true,generation=generation}
+    end,
+    state=function() return audio end
+  }
+}
+local server=jarvis.settings.server
+jarvis.settings.server=nil
+local plugin=dofile("main.lua")
+plugin.init()
+tick()
+local ok, err=pcall(plugin.panel_action, {action="pair"})
+assert(not ok and err:find("адрес сервера"))
+jarvis.settings.server=server
+plugin.configure()
+local function music(op,args,fail)
+  local r=plugin.music{op=op,args=args}
+  safe(r)
+  if fail then assert(r.error,op) else assert(not r.error,r.error) end
+  return r.value
+end
+local function panel(action)
+  local r=plugin.panel_action{action=action}
+  safe(r)
+  return r.message
+end
+music("play",{query="track 1"},true)
+assert(panel("pair"):find("123456"))
+panel("check")
+assert(not storage.login)
+confirmed=true
+panel("check")
+assert(storage.login)
+jarvis.settings.server=nil
+plugin=dofile("main.lua")
+plugin.init()
+assert(panel("check"):find("подключён"))
+jarvis.settings.server=server
+assert(music("play",{query="Track 2 из джеллифин"}).ID==guid(2))
+local now_playing = music("snapshot")
+assert(now_playing.source == "jellyfin-music" and now_playing.source_name == "Jellyfin")
+audio.pos=8
+local first=audio.url
+assert(music("pause").paused)
+music("seek",{delta=2})
+assert(music("state").paused)
+music("resume")
+assert(audio.url~=first and audio.url:find("startTimeTicks=100000000",1,true) and audio.duration==50)
+audio.pos=5
+assert(music("state").pos==15)
+music("play",{query="трек missing"},true)
+assert(music("state").cur.ID==guid(2))
+music("play_liked",{index=0})
+music("queue_move",{index=0,to=1,expected=guid(2),target=guid(1)},true)
+music("queue_move",{index=0,to=1,expected=guid(2),target=guid(3)})
+assert(music("snapshot").next[1].ID==guid(3))
+audio.ended=true
+tick()
+assert(music("state").cur.ID==guid(3))
+music("prev")
+assert(music("state").cur.ID==guid(1))
+music("queue_play",{index=1,expected=guid(2)})
+assert(music("state").cur.ID==guid(2))
+music("prev")
+assert(music("state").cur.ID==guid(1))
+music("repeat",{mode="one"})
+audio.ended=true
+tick()
+assert(music("state").cur.ID==guid(1))
+music("repeat",{mode="all"})
+music("next")
+music("next")
+music("next")
+assert(music("state").cur.ID==guid(1))
+local pl="playlist:"..guid(5)
+assert(#music("playlist_items",{id=pl}).items==102)
+music("play_playlist",{id=pl,index=100})
+assert(music("state").cur.ID==guid(101))
+music("repeat",{mode="off"})
+audio.ended=true
+tick()
+audio.ended=true
+tick()
+assert(not music("state").active)
+music("play_id",{id=guid(1)})
+audio.error="mocktoken"
+tick()
+assert(not music("state").active)
+
+-- One artist, a self-titled album, and unrelated or ambiguous voice input.
+local ambiguous, requests = false, 0
+jarvis.fetch=function(url, opts)
+  requests=requests+1
+  assert(not url:find("рисин",1,true) or url:find("searchTerm=",1,true))
+  local function rows(items) return {ok=true,status=200,body={Items=items,TotalRecordCount=#items}} end
+  if url:find("artistIds="..guid(6),1,true) then return rows{item(1),item(2),item(3)} end
+  if url:find("parentId="..guid(7),1,true) then return rows{item(2)} end
+  if url:find("searchTerm=",1,true) and not url:find("searchTerm=rising%%20alexandria") then
+    return rows{}
+  end
+  if url:find("/Artists",1,true) then
+    local options={{Id=guid(6),Name="Rising Alexandria"},{Id=guid(9),Name="свет"}}
+    if ambiguous then options[2]={Id=guid(8),Name="Risin Aleksandria"} end
+    return rows(options)
+  end
+  if url:find("includeItemTypes=MusicAlbum",1,true) then
+    return rows{{Id=guid(7),Name="Rising Alexandria"}}
+  end
+  return rows{}
+end
+local phrase="включи рисинг александрию"
+local no_audio=generation
+plugin.configure()
+tick()
+local calls=requests
+for _,other in ipairs({"включи свет","включи свет на кухне","выключи рисинг александрию",
+     "включи таймер","поставь будильник","включи рисинг александрию на ютубе",
+     "поставь яндекс музыку","кто такие рисинг александрия","включи рисинг","стоп"}) do
+  assert(plugin.command(other)==nil,other)
+end
+assert(requests==calls and generation==no_audio)
+local test=plugin.panel_action{action="test-phrase",step="phrase",value=phrase}
+assert(test.message:find("Rising Alexandria") and test.message:find("3") and generation==no_audio)
+for _,cmd in ipairs({phrase,"включи рисин александрию","поставь группу Rising Alexandria",
+                     "включи рисинг александрию в Jellyfin",
+                     "джарвис включи рисинг александрия из джеллифин"}) do
+  local count=generation
+  assert(plugin.command(cmd):find("Rising Alexandria"))
+  assert(generation==count+1 and music("snapshot").queue==2)
+  music("stop")
+end
+jarvis.settings.artist_commands=false
+assert(plugin.command(phrase)==nil)
+jarvis.settings.artist_commands=true
+for _,q in ipairs({"рисин александрию", "включи рисин александрия", "группу рисинг александрию",
+                   "рисинг александрия из джеллифин", "Rising Alexandria"}) do
+  assert(#music("search",{query=q}).items==3,q)
+  assert(music("play",{query=q}).ID==guid(1),q)
+  assert(music("snapshot").queue==2)
+end
+assert(music("play",{query="альбом рисин александрию"}).ID==guid(2))
+assert(music("snapshot").queue==0)
+local before=generation
+music("play",{query="чужая группа"},true)
+music("play",{query="трек рисин александрия"},true)
+ambiguous=true
+plugin.configure()
+tick()
+assert(plugin.command(phrase)==nil)
+music("play",{query="рисин александрия"},true)
+assert(before==generation)
+jarvis.fetch=fetch
+music("stop")
+disconnected=true
+music("search",{query="test"},true)
+disconnected=false
+expired=true
+music("play_id",{id=guid(1)},true)
+assert(not storage.login and not music("state").active)
+expired=false
+panel("pair")
+panel("check")
+panel("logout")
+assert(not storage.login)
+print("Music contract tests OK")

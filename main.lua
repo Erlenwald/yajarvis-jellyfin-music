@@ -1,0 +1,597 @@
+-- YaJarvis handles speech, mixing and output. Only this plugin talks to Jellyfin.
+local source, name = "jellyfin-music", "Jellyfin"
+local device, base, session, pending
+local queue, history, liked, previous = {}, {}, {}, {}
+local current, generation, paused, offset, position, failure, mode
+local max_tracks = 1000
+local artist_index, refresh_at = nil, 0
+
+local function str(v)
+  return type(v) == "string" and v or ""
+end
+
+local function decode(body)
+  local ok, result = pcall(jarvis.json.decode, body)
+  if not ok or type(result) ~= "table" then error("Неверный ответ Jellyfin.", 0) end
+  return result
+end
+
+local function array(t)
+  return #t > 0 and t or decode("[]")
+end
+
+local function id(v)
+  if not str(v):match("^[%x%-]+$") or #v:gsub("%-", "") ~= 32 then
+    error("Неверный идентификатор Jellyfin.", 0)
+  end
+  return v
+end
+
+local function query(params)
+  local parts = {}
+  for k, v in pairs(params) do
+    parts[#parts+1] = k .. "=" .. jarvis.urlencode(tostring(v))
+  end
+  return "?" .. table.concat(parts, "&")
+end
+
+local function reset(message)
+  jarvis.audio.stop()
+  current, generation, paused, offset, position = nil, nil, false, 0, 0
+  queue, previous, failure = {}, {}, message or ""
+end
+
+local function clear_session()
+  reset()
+  artist_index, refresh_at = nil, 0
+  session, pending, history, liked, mode = nil, nil, {}, {}, "off"
+  jarvis.store.set("login", nil)
+  jarvis.status("Получите код для входа в Jellyfin")
+end
+
+local function request(path, params, method, body, anonymous)
+  if not base then error("Сначала укажите адрес сервера Jellyfin в настройках.", 0) end
+  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.3"'
+  if not anonymous then
+    if not session then error("Подключите Jellyfin по коду в настройках плагина.", 0) end
+    auth = auth .. ', Token="' .. session.token .. '"'
+    if params then params.userId = session.user end
+  end
+  local headers = { Authorization = auth }
+  if body then headers["Content-Type"] = "application/json" end
+  local url = base .. path .. (params and query(params) or "")
+  local ok, r = pcall(jarvis.fetch, url, {
+    method = method or "GET", headers = headers, timeout_ms = 4500,
+    body = body and jarvis.json.encode(body) or nil
+  })
+  if not ok then error("Нет ответа Jellyfin. Проверьте адрес и сеть колонки.", 0) end
+  if not r.ok then
+    if r.status == 401 and not anonymous then
+      clear_session()
+      error("Сеанс Jellyfin истёк. Подключите колонку заново.", 0)
+    end
+    if r.status == 403 then error("Jellyfin запретил операцию. Проверьте права пользователя.", 0) end
+    if r.status == 404 and anonymous then error("Проверьте Quick Connect в Jellyfin и получите новый код.", 0) end
+    error("Ошибка Jellyfin, HTTP " .. tostring(r.status), 0)
+  end
+  if r.status == 204 or r.body == "" then return {} end
+  return decode(r.body)
+end
+
+local function panel(req)
+  if req.action == "logout" then
+    local ok = not session or pcall(request, "/Sessions/Logout", nil, "POST")
+    clear_session()
+    return {message = ok and "Колонка отключена." or "Вход удалён с колонки. Завершите сеанс также на сервере."}
+  end
+  if req.action == "pair" then
+    if session then error("Сначала выйдите из текущего аккаунта Jellyfin.", 0) end
+    local r = request("/QuickConnect/Initiate", nil, "POST", nil, true)
+    if str(r.Secret) == "" or not str(r.Code):match("^%d+$") then error("Сервер не выдал код.", 0) end
+    pending = {secret = r.Secret, expires = jarvis.now() + 180000}
+    return {message = "Код " .. r.Code .. ". Введите его в профиле Jellyfin → Быстрое подключение. Затем нажмите «Завершить вход и проверить»."}
+  end
+  if req.action ~= "check" then error("Неизвестное действие.", 0) end
+  if not session then
+    if not pending or pending.expires <= jarvis.now() then error("Получите новый код Jellyfin.", 0) end
+    local r = request("/QuickConnect/Connect", {secret=pending.secret}, "GET", nil, true)
+    if r.Authenticated ~= true then return {message="Сначала подтвердите код в Jellyfin."} end
+    local login = request("/Users/AuthenticateWithQuickConnect", nil, "POST", {Secret=pending.secret}, true)
+    if not str(login.AccessToken):match("^[%w_%.%-]+$") or type(login.User) ~= "table" then
+      error("Не удалось войти в Jellyfin.", 0)
+    end
+    session = {token=login.AccessToken, user=id(login.User.Id), server=base}
+    jarvis.store.set("login", session)
+    pending = nil
+  end
+  local r = request("/Items", {recursive=true, includeItemTypes="Audio", limit=1, enableImages=false})
+  local message = "Jellyfin подключён. Доступно треков — " .. tostring(r.TotalRecordCount or 0) .. "."
+  jarvis.status(message)
+  return {message=message}
+end
+
+-- Only public track metadata goes to the panel, voice engine and queue.
+local function track(v)
+  local artist = type(v.Artists) == "table" and table.concat(v.Artists, ", ") or str(v.AlbumArtist)
+  local key = id(v.Id)
+  if type(v.UserData) == "table" then liked[key] = v.UserData.IsFavorite == true or nil end
+  return {ID=key, Title=str(v.Name), Author=artist, Album=str(v.Album),
+          Duration=(tonumber(v.RunTimeTicks) or 0) / 10000000}
+end
+
+local function list(path, params, limit, convert)
+  local result, total = {}, 0
+  params.enableImages, params.enableUserData = false, true
+  local start = 0
+  repeat
+    params.startIndex, params.limit = start, math.min(100, limit - start)
+    local data = request(path, params)
+    if type(data.Items) ~= "table" then error("Jellyfin не вернул список.", 0) end
+    total = tonumber(data.TotalRecordCount) or #data.Items
+    for _, v in ipairs(data.Items) do
+      local item = convert(v)
+      if item then result[#result+1] = item end
+    end
+    start = start + #data.Items
+  until start >= total or start >= limit or #data.Items == 0
+  return result, total
+end
+
+local function tracks(params, limit, path)
+  if not path then params.recursive, params.includeItemTypes = true, "Audio" end
+  return list(path or "/Items", params, limit or max_tracks, function(v)
+    if v.Type == "Audio" then return track(v) end
+  end)
+end
+
+local function groups(kind, search)
+  local params = {searchTerm=search, sortBy="SortName"}
+  local path = kind == "artist" and "/Artists" or "/Items"
+  if kind ~= "artist" then
+    params.recursive = true
+    params.includeItemTypes = kind == "album" and "MusicAlbum" or "Playlist"
+  end
+  return list(path, params, search and 30 or 300, function(v)
+    if kind == "playlist" and v.MediaType == "Video" then return end
+    return {ID=kind .. ":" .. id(v.Id), kind=kind, Title=str(v.Name), Author=str(v.AlbumArtist)}
+  end)
+end
+
+local function group_tracks(key, limit)
+  if key == "liked" then return tracks({isFavorite=true, sortBy="SortName"}) end
+  local kind, value = key:match("^(%a+):(.+)$")
+  if kind == "artist" then return tracks({artistIds=id(value), sortBy="Album,ParentIndexNumber,IndexNumber"}, limit) end
+  if kind == "album" then return tracks({parentId=id(value), sortBy="ParentIndexNumber,IndexNumber"}, limit) end
+  if kind == "playlist" then return tracks({}, max_tracks, "/Playlists/" .. id(value) .. "/Items") end
+  error("Неизвестная подборка Jellyfin.", 0)
+end
+
+local function clean(q)
+  q = " " .. jarvis.norm(str(q)) .. " "
+  for _, alias in ipairs({"джеллифин", "джелифин", "jellyfin music", "jellyfin"}) do
+    for _, prep in ipairs({"из", "в", "через", "на", "с"}) do
+      q = q:gsub(" " .. prep .. " " .. alias .. " ", " ")
+    end
+  end
+  return q:match("^%s*(.-)%s*$")
+end
+
+local function exact(t, q)
+  return jarvis.norm(t.Title) == q or jarvis.norm(t.Author .. " " .. t.Title) == q
+      or jarvis.norm(t.Title .. " " .. t.Author) == q
+end
+
+local function best(items, q)
+  for _, t in ipairs(items) do
+    if exact(t, q) then return t end
+  end
+  return items[1]
+end
+
+-- Compare whole names across scripts only after a normal Jellyfin lookup.
+-- Do not infer the requested artist from the size of the library.
+local letters = {}
+do
+  local latin = {"a","b","v","g","d","e","zh","z","i","i","k","l","m","n","o","p",
+                 "r","s","t","u","f","h","ts","ch","sh","sch","","i","","e","yu","ya"}
+  for i, s in ipairs(latin) do letters[0x430+i-1] = s end
+end
+
+local function spoken_key(text)
+  local words = {}
+  for raw in text:gmatch("%S+") do
+    -- «Александрию», «Александрия» and Alexandria share the same ending.
+    local word = raw:gsub("ию$", "ia"):gsub("ия$", "ia")
+    local parts = {}
+    for _, code in utf8.codes(word) do
+      parts[#parts+1] = letters[code] or utf8.char(code)
+    end
+    local value = table.concat(parts):gsub("x", "ks"):gsub("ing$", "in")
+    words[#words+1] = value
+  end
+  return table.concat(words)
+end
+
+-- The fast command hook runs before smart-home routing. Index names locally
+-- so that other commands (including room and device names) never leave here.
+local function refresh_artists()
+  if not session or jarvis.settings.artist_commands == false then return end
+  refresh_at = jarvis.now() + 60000
+  local index = {names={}, spoken={}}
+  local function add(bucket, key, artist)
+    local prev = bucket[key]
+    if prev == nil then bucket[key] = artist
+    elseif prev and prev.ID ~= artist.ID then bucket[key] = false end
+  end
+  local artists = groups("artist")
+  for _, artist in ipairs(artists) do
+    local title = jarvis.norm(artist.Title)
+    add(index.names, title, artist)
+    if title:find("[a-z]") then add(index.spoken, spoken_key(title), artist) end
+  end
+  artist_index = index
+  refresh_at = jarvis.now() + 600000
+end
+
+local reserved = {}
+for token in ("свет лампу лампы люстру подсветку вытяжку розетку телевизор таймер будильник алису яндекс радио музыку ютуб youtube"):gmatch("%S+") do
+  reserved[token] = true
+end
+
+local function command_artist(text)
+  if not session or not artist_index or jarvis.settings.artist_commands == false then return end
+  local verb, q = jarvis.norm(text):gsub("^джарвис ", ""):match("^(%S+) (.+)$")
+  if verb ~= "включи" and verb ~= "поставь" and verb ~= "запусти" then return end
+  q = clean(q):gsub("^пожалуйста ", ""):gsub(" пожалуйста$", "")
+  local explicit = false
+  for _, prefix in ipairs({"музыку группы ", "песни группы ", "группу ", "исполнителя ", "музыку "}) do
+    if q:sub(1,#prefix) == prefix then
+      q, explicit = q:sub(#prefix+1), true
+      break
+    end
+  end
+  if q == "" or #q > 300 then return end
+  if not explicit then
+    for word in q:gmatch("%S+") do
+      if reserved[word] then return end
+    end
+  end
+  local literal = artist_index.names[q]
+  if literal ~= nil then return literal end
+  if q:find("[\208\209]") then
+    local key = spoken_key(q)
+    if #key >= 5 then return artist_index.spoken[key] end
+  end
+end
+
+local function resolve_group(kind, q, explicit)
+  local match = best(groups(kind, q), q)
+  if match and exact(match, q) then return match end
+  if kind ~= "playlist" and q:find("[\208\209]") then
+    local key = spoken_key(q)
+    if #key >= 5 then
+      local candidate
+      for _, item in ipairs(groups(kind)) do
+        local title = jarvis.norm(item.Title)
+        if title:find("[a-z]") and spoken_key(title) == key then
+          if candidate and candidate.ID ~= item.ID then
+            error("Нашёл несколько совпадений. Уточните название в Jellyfin.", 0)
+          end
+          candidate = item
+        end
+      end
+      if candidate then return candidate end
+    end
+  end
+  if explicit then return match end
+end
+
+-- Jellyfin's audio search matches titles. Try both ends of a spoken
+-- artist + title request and only accept a verified combined match.
+local function search(q)
+  if q == "" or #q > 600 then error("Укажите название для поиска.", 0) end
+  local found = tracks({searchTerm=q}, 40)
+  if #found > 0 then return found end
+  local first, last = q:match("^(%S+) .*%s(%S+)$")
+  if not first then first, last = q:match("^(%S+) (%S+)$") end
+  if first then
+    for _, word in ipairs({last, first}) do
+      for _, item in ipairs(tracks({searchTerm=word},100)) do
+        if exact(item, q) then return {item} end
+      end
+    end
+  end
+  return found
+end
+
+local function lookup(q, kind, limit)
+  if q == "" or #q > 600 then error("Укажите название для поиска.", 0) end
+  if kind and kind ~= "track" then
+    local group = resolve_group(kind, q, true)
+    if not group then return {} end
+    return group_tracks(group.ID, limit)
+  end
+  local found = search(q)
+  local chosen = best(found, q)
+  if not kind and (not chosen or not exact(chosen,q)) then
+    local artist = resolve_group("artist", q)
+    if artist then return group_tracks(artist.ID, limit) end
+    if not chosen then
+      local album = resolve_group("album", q)
+      if album then return group_tracks(album.ID, limit) end
+    end
+  end
+  if limit then return found end
+  return {chosen}
+end
+
+local function select_tracks(op, a)
+  local key, q = str(a.id), clean(a.query)
+  if op == "play_liked" or q == "избранное" or q == "любимые треки" then key = "liked" end
+  if key ~= "" then
+    if op == "play_album" and not key:find(":",1,true) then key = "album:" .. key end
+    if key == "liked" or key:find(":",1,true) then return group_tracks(key) end
+    local item = request("/Items/" .. id(key), {})
+    if item.Type ~= "Audio" then error("Нужен музыкальный трек.", 0) end
+    return {track(item)}
+  end
+  if op ~= "search" and (a.autoplay == true or q == "музыку" or q == "музыка" or q == "случайную музыку") then
+    return tracks({sortBy="Random"}, 40)
+  end
+  local kind = op == "play_playlist" and "playlist" or op == "play_album" and "album" or nil
+  q = q:gsub("^включи ", ""):gsub("^поставь ", ""):gsub("^музыку группы ", "группу ")
+  local prefix, rest = q:match("^(%S+) (.+)$")
+  local explicit = ({["альбом"]="album", ["исполнителя"]="artist", ["группу"]="artist",
+    ["исполнитель"]="artist", ["группа"]="artist", ["группы"]="artist",
+    ["плейлист"]="playlist", ["трек"]="track", ["песню"]="track"})[prefix]
+  if explicit then kind, q = explicit, rest end
+  return lookup(q, kind, op == "search" and 40 or nil)
+end
+
+-- Seek on the server. Transcoded streams do not reliably support byte ranges.
+local function start(t, at)
+  if not session then error("Сначала подключите Jellyfin.", 0) end
+  -- Reusing a transcode after pause can replay the old stream from zero.
+  local url = base .. "/Audio/" .. id(t.ID) .. "/stream.mp3" .. query({
+    playSessionId=string.format("%016x%08x%08x", jarvis.now(), jarvis.random(1,2147483647), jarvis.random(1,2147483647)),
+    api_key=session.token, deviceId=device, audioCodec="mp3", audioBitRate=192000,
+    audioChannels=2, allowAudioStreamCopy=false, startTimeTicks=math.floor(at*10000000)
+  })
+  local ok, r = pcall(jarvis.audio.play, url, {duration=math.max(0, t.Duration-at)})
+  if not ok or not r.ok then error("Не удалось открыть аудиопоток Jellyfin.", 0) end
+  current, generation, paused, offset, position, failure = t, r.generation, false, at, at, ""
+  if at == 0 then
+    for i, old in ipairs(history) do
+      if old.ID == t.ID then table.remove(history, i) break end
+    end
+    t.Updated = jarvis.now()
+    table.insert(history, 1, t)
+    if #history > 30 then table.remove(history) end
+  end
+  return t
+end
+
+local function advance(ended)
+  if ended and mode == "one" then return start(current, 0) end
+  if #queue == 0 and mode == "all" then
+    if #previous == 0 then return start(current, 0) end
+    queue, previous = previous, {}
+    queue[#queue+1] = current
+  elseif #queue == 0 then
+    reset()
+    return "Остановлено."
+  else
+    previous[#previous+1] = current
+  end
+  return start(table.remove(queue, 1), 0)
+end
+
+local function poll()
+  if not current or paused then return end
+  local s = jarvis.audio.state()
+  if s.generation ~= generation then return end
+  position = offset + (s.pos or 0)
+  if str(s.error) ~= "" then
+    reset("Ошибка потока Jellyfin. Проверьте подключение и разрешение на перекодирование.")
+    jarvis.status(failure)
+  elseif s.ended then
+    if not pcall(advance, true) then reset("Не удалось продолжить очередь Jellyfin.") end
+  end
+end
+
+local function state()
+  local status = failure ~= "" and failure or "Сейчас ничего не играет"
+  if current then status = (paused and "На паузе " or "Играет ") .. current.Author .. " — " .. current.Title end
+  return {active=current~=nil, paused=paused, playing=current~=nil and not paused,
+    cur=current or {}, pos=position, dur=current and current.Duration or 0,
+    ["repeat"]=mode=="one", status=status}
+end
+
+local function snapshot()
+  local ids, upcoming = {}, {}
+  for key in pairs(liked) do ids[#ids+1] = key end
+  for i=1,math.min(50,#queue) do upcoming[i] = queue[i] end
+  local s = state()
+  s.source, s.source_name, s.track = source, name, s.cur
+  s.album, s.error = current and current.Album or "", failure
+  s.loading = current ~= nil and not paused and jarvis.audio.state().buffering == true
+  s.next, s.queue, s.history = array(upcoming), #queue, array(history)
+  s.liked, s.liked_ids, s.can_like = current and liked[current.ID] or false, array(ids), true
+  s.can_reorder, s.repeat_mode = true, mode
+  return s
+end
+
+local function play(op, a)
+  local items = select_tracks(op, a)
+  if #items == 0 then error("В подборке нет доступной музыки.", 0) end
+  local index = (tonumber(a.index) or 0) + 1
+  if not items[index] then error("Обновите список треков.", 0) end
+  if a.shuffle == true then
+    for i=#items,2,-1 do
+      local j = jarvis.random(1,i)
+      items[i], items[j] = items[j], items[i]
+    end
+  end
+  local first = items[index]
+  if op == "enqueue" or a.queue == true then
+    if not current then error("Сначала включите музыку из Jellyfin.", 0) end
+    if #queue + #previous + #items - index + 2 > max_tracks then error("Очередь заполнена.", 0) end
+    for i=index,#items do queue[#queue+1] = items[i] end
+  else
+    start(first, 0)
+    previous, queue = {}, {}
+    for i=1,index-1 do previous[i] = items[i] end
+    for i=index+1,#items do queue[#queue+1] = items[i] end
+  end
+  return first
+end
+
+local function queue_edit(op, a)
+  local function check(index, expected)
+    local i = (tonumber(index) or -1) + 1
+    if not queue[i] or (str(expected) ~= "" and expected ~= queue[i].ID) then
+      error("Очередь изменилась. Обновите список.", 0)
+    end
+    return i
+  end
+  local index = check(a.index, a.expected)
+  if op == "queue_move" then
+    local to = check(a.to, a.target)
+    table.insert(queue, to, table.remove(queue,index))
+  elseif op == "queue_play" then
+    local t = queue[index]
+    local old = current
+    start(t, 0)
+    previous[#previous+1] = old
+    return table.remove(queue,index)
+  else
+    table.remove(queue,index)
+  end
+  return true
+end
+
+local function run(op, a)
+  if op == "state" or op == "status" then return state() end
+  if op == "snapshot" then return snapshot() end
+  if op == "library" then
+    return {playlists=array(groups("playlist")), albums=array(groups("album")),
+            artists=array(groups("artist")), liked=true}
+  end
+  if op == "playlist_items" or op == "playlist_tracks" then
+    local items, total = group_tracks(str(a.id))
+    return {items=array(items), tracks=array(items), total=total}
+  end
+  if op == "search" then
+    return {items=array(select_tracks(op,a))}
+  end
+  if op == "play" or op == "play_id" or op == "play_album" or op == "play_liked"
+    or op == "play_playlist" or op == "enqueue" then return play(op,a) end
+  if op == "stop" then reset() return state() end
+  if op == "like" then
+    local key = id(str(a.id) ~= "" and a.id or current and current.ID)
+    local enable = a.liked ~= false
+    request("/UserFavoriteItems/" .. key, {}, enable and "POST" or "DELETE")
+    liked[key] = enable or nil
+    return enable
+  end
+  if op == "resume_saved" and history[1] then return start(history[1],0) end
+  if not current then error("Сейчас в Jellyfin ничего не играет.", 0) end
+  if op == "pause" then
+    if not paused then jarvis.audio.stop() paused = true end
+    return state()
+  elseif op == "resume" then
+    if paused then return start(current, position) end
+    return current
+  elseif op == "seek" then
+    local at = math.max(0, (a.abs == true and 0 or position) + (tonumber(a.delta) or 0))
+    if current.Duration > 0 then at = math.min(at, math.max(0,current.Duration-1)) end
+    if paused then position = at return current end
+    return start(current, at)
+  elseif op == "next" then return advance(false)
+  elseif op == "prev" then
+    if #previous == 0 then return start(current,0) end
+    local old = current
+    start(previous[#previous], 0)
+    table.insert(queue, 1, old)
+    return table.remove(previous)
+  elseif op == "repeat" then
+    mode = (a.mode == "all" and "all") or ((a.mode=="one" or a.on==true) and "one") or "off"
+    return mode == "one"
+  elseif op == "queue_clear" then queue = {} return true
+  elseif op == "queue_move" or op == "queue_play" or op == "queue_remove" or op == "unqueue" then
+    return queue_edit(op,a)
+  end
+  error("Операция не поддерживается: " .. op, 0)
+end
+
+local function configure()
+  local saved = jarvis.store.get("login")
+  -- Older packages could supply the server solely through a manifest default.
+  local configured = jarvis.settings.server
+  if configured == nil and type(saved) == "table" then configured = saved.server end
+  local url = str(configured):gsub("/+$", "")
+  refresh_at = 0
+  if url == "" or not url:match("^https?://[^/]+") or url:find("[%s@?#\\]") then
+    if base then clear_session() end
+    base = nil
+    jarvis.status("Укажите адрес сервера Jellyfin в настройках.")
+    return
+  end
+  if base == url then return end
+  if base then clear_session() end
+  base, mode, history, liked = url, "off", {}, {}
+  reset()
+  if type(saved)=="table" and saved.server == base then session = saved end
+  jarvis.status(session and "Jellyfin подключён" or "Получите код для входа в Jellyfin")
+end
+
+local function command(text)
+  local artist = command_artist(text)
+  if not artist then return nil end
+  local ok = pcall(play, "play", {id=artist.ID})
+  if not ok then return "Не удалось включить исполнителя в Jellyfin. Проверьте подключение." end
+  return "Включаю " .. artist.Title .. "."
+end
+
+local function panel_action(req)
+  if req.action ~= "test-phrase" then return panel(req) end
+  if req.step ~= "phrase" then
+    return {message="Проверка быстрой команды без запуска плеера.",
+            prompt={step="phrase",type="text",label="Введите фразу, например «включи» и имя группы"}}
+  end
+  if not session then return {message="Сначала подключите Jellyfin."} end
+  if jarvis.settings.artist_commands == false then return {message="Быстрые команды выключены."} end
+  if not pcall(refresh_artists) then return {message="Не удалось обновить список исполнителей."} end
+  local artist = command_artist(req.value)
+  if not artist then return {message="Плагин пропустит эту фразу. Дальше её обработает Джарвис."} end
+  local ok, items, total = pcall(group_tracks, artist.ID, 1)
+  if not ok or #items == 0 then return {message="У исполнителя нет доступных треков. Проверьте Jellyfin."} end
+  return {message="Быстрая команда Jellyfin. Исполнитель — " .. artist.Title .. ". Треков — " .. total .. "."}
+end
+
+return {
+  init=function()
+    device = jarvis.store.get("device")
+    if type(device) ~= "string" then
+      device = "yajarvis-" .. jarvis.now() .. "-" .. jarvis.random(100000,999999)
+      jarvis.store.set("device",device)
+    end
+    configure()
+    jarvis.timers.every(500,function()
+      poll()
+      if session and jarvis.settings.artist_commands ~= false and jarvis.now() >= refresh_at then
+        pcall(refresh_artists)
+      end
+    end)
+  end,
+  configure=configure,
+  panel_action=panel_action,
+  command=command,
+  on_uninstall=function() if session then panel({action="logout"}) end end,
+  music=function(req)
+    poll()
+    local ok, result = pcall(run, req.op, type(req.args)=="table" and req.args or {})
+    if not ok then return {state=state(), error=tostring(result)} end
+    return {state=state(), value=result}
+  end
+}
