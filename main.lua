@@ -5,7 +5,7 @@ local queue, history, liked, previous = {}, {}, {}, {}
 local current, generation, paused, offset, position, failure, mode
 local max_tracks = 1000
 local artist_index, refresh_at = nil, 0
-local cover_url, cover_data, cover_retry
+local covers = {}
 
 local function str(v)
   return type(v) == "string" and v or ""
@@ -38,7 +38,7 @@ end
 
 local function reset(message)
   jarvis.audio.stop()
-  cover_url, cover_data, cover_retry = nil, nil, nil
+  covers = {}
   current, generation, paused, offset, position = nil, nil, false, 0, 0
   queue, previous, failure = {}, {}, message or ""
 end
@@ -53,7 +53,7 @@ end
 
 local function request(path, params, method, body, anonymous)
   if not base then error("Сначала укажите адрес сервера Jellyfin в настройках.", 0) end
-  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.5"'
+  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.6"'
   if not anonymous then
     if not session then error("Подключите Jellyfin по коду в настройках плагина.", 0) end
     auth = auth .. ', Token="' .. session.token .. '"'
@@ -123,23 +123,33 @@ local function artwork(v)
   return base .. "/Items/" .. key .. "/Images/Primary?format=Jpg&maxWidth=320&maxHeight=320&quality=85&tag=" .. jarvis.urlencode(tag)
 end
 
--- A local server URL may be unreachable from the panel or blocked by music_art.
--- Keep only the current cover in memory, never a base64 string per queue item.
-local function now_cover(url)
-  if not url then return nil end
+-- Never wait for a JPEG in a player request. Older hosts use the public URL.
+local function warm_cover(url)
+  if not url then return end
   local now = jarvis.now()
-  if url == cover_url and (cover_data or now < cover_retry) then return cover_data or url end
-  cover_url, cover_data, cover_retry = url, nil, now + 60000
-  local ok, r = pcall(jarvis.fetch, url, {
+  local old = covers[url]
+  if old and (old.data or now < old.retry) then return end
+  local slot = {retry=now + 60000}
+  covers[url] = slot
+  pcall(jarvis.fetch_async, url, {
     method="GET", timeout_ms=1500, response_encoding="base64"
-  })
-  if ok and type(r) == "table" and r.ok then
+  }, function(r)
+    if covers[url] ~= slot or type(r) ~= "table" or not r.ok then return end
     local data = str(r.body_base64)
     if #data <= 160 * 1024 and data:sub(1,4) == "/9j/" then
-      cover_data = "data:image/jpeg;base64," .. data
+      slot.data = "data:image/jpeg;base64," .. data
     end
+  end)
+end
+
+local function warm_covers()
+  if not current or not jarvis.fetch_async then return end
+  local now, upcoming = current.Art, queue[1] and queue[1].Art
+  for url in pairs(covers) do
+    if url ~= now and url ~= upcoming then covers[url] = nil end
   end
-  return cover_data or url
+  warm_cover(now)
+  warm_cover(upcoming)
 end
 
 -- Only public track metadata goes to the panel, voice engine and queue.
@@ -470,7 +480,8 @@ local function snapshot()
   local s = state()
   s.source, s.source_name, s.track = source, name, s.cur
   if current and current.Art then
-    s.cover = now_cover(current.Art)
+    local slot = covers[current.Art]
+    s.cover = slot and slot.data or current.Art
     s.track = {}
     for k,v in pairs(current) do s.track[k] = v end
     s.track.Art = s.cover
@@ -641,6 +652,7 @@ return {
     configure()
     jarvis.timers.every(500,function()
       poll()
+      warm_covers()
       if session and jarvis.settings.artist_commands ~= false and jarvis.now() >= refresh_at then
         pcall(refresh_artists)
       end
@@ -653,6 +665,7 @@ return {
   music=function(req)
     poll()
     local ok, result = pcall(run, req.op, type(req.args)=="table" and req.args or {})
+    warm_covers()
     if not ok then return {state=state(), error=tostring(result)} end
     return {state=state(), value=result}
   end

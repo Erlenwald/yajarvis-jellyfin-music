@@ -233,13 +233,16 @@ local album={Id=guid(20), Name="Album", ImageTags={Primary="album1"}}
 local own, inherited, bare=item(1),item(2),item(3)
 own.AlbumId, own.AlbumPrimaryImageTag, own.ImageTags=album.Id,"album1",{Primary="track1"}
 inherited.AlbumId, inherited.AlbumPrimaryImageTag, inherited.ImageTags=album.Id,"album1",{}
-local images, broken=0,false
+local images, sync_images={},0
+jarvis.fetch_async=function(url,opts,done)
+  assert(url:find("/Images/Primary",1,true) and not url:find("api_key",1,true))
+  assert(opts.response_encoding=="base64" and opts.timeout_ms==1500)
+  images[#images+1]={url=url,done=done}
+end
 jarvis.fetch=function(url,opts)
   if url:find("/Images/Primary",1,true) then
-    images=images+1
-    assert(opts.response_encoding=="base64" and not url:find("api_key",1,true))
-    if broken then error("image offline") end
-    return {ok=true,body_base64="/9j/"..(url:find("track1",1,true) and "AAAA" or "BBBB")}
+    sync_images=sync_images+1
+    error("blocking image request")
   end
   assert(url:find("enableImages=true",1,true) and url:find("enableImageTypes=Primary",1,true))
   local rows={}
@@ -251,22 +254,53 @@ local thumb=music("library").albums[1].Thumb
 assert(thumb:find("/base/Items/"..album.Id.."/Images/Primary",1,true))
 local found=music("search",{query="track"}).items
 assert(found[1].Art:find("/Items/"..own.Id.."/Images/Primary",1,true))
-assert(found[2].Art==thumb and not found[3].Art and images==0)
+assert(found[2].Art==thumb and not found[3].Art and #images==0)
 music("play_liked")
+audio.pos=37
 local snap=music("snapshot")
-assert(snap.cover=="data:image/jpeg;base64,/9j/AAAA" and snap.track.Art==snap.cover)
+assert(snap.pos==37 and snap.cover==found[1].Art and snap.track.Art==snap.cover)
 assert(snap.next[1].Art==thumb and snap.history[1].Art==found[1].Art)
-assert(music("snapshot").cover==snap.cover and images==1)
+assert(#images==2 and images[1].url==snap.cover and images[2].url==thumb)
+
+-- Both requests are pending. A skip must already expose the new clock and title.
 music("next")
-assert(music("snapshot").cover=="data:image/jpeg;base64,/9j/BBBB" and images==2)
+snap=music("snapshot")
+assert(snap.track.Title=="Track 2" and snap.pos==0 and snap.cover==thumb)
+local jpeg="data:image/jpeg;base64,/9j/"
+images[2].done({ok=true,body_base64="/9j/BBBB"})
+assert(music("snapshot").cover==jpeg.."BBBB" and #images==2)
+audio.pos=21
+music("prev")
+images[1].done({ok=true,body_base64="/9j/OLD"})
+snap=music("snapshot")
+assert(#images==3 and snap.pos==0 and snap.track.Title=="Track 1" and snap.cover==found[1].Art)
+images[3].done({ok=true,body_base64="/9j/AAAA"})
+snap=music("snapshot")
+assert(snap.cover==jpeg.."AAAA" and snap.track.Art==snap.cover and snap.cur.Art==found[1].Art)
+
+-- Automatic advance uses the preloaded image, then clears it on a bare track.
+audio.pos, audio.ended=60,true
+tick()
+snap=music("snapshot")
+assert(snap.track.Title=="Track 2" and snap.pos==0 and snap.cover==jpeg.."BBBB" and #images==3)
 music("next")
 assert(not music("snapshot").cover and not music("snapshot").track.Art)
-broken=true
 music("play_liked")
+images[4].done({ok=false,status=0})
 assert(music("snapshot").cover==found[1].Art and music("state").playing)
-assert(music("snapshot").track.Art==found[1].Art and images==3)
+assert(music("snapshot").track.Art==found[1].Art and #images==5)
 music("stop")
+images[5].done({ok=true,body_base64="/9j/LATE"})
 assert(not music("snapshot").cover)
+jarvis.fetch_async=function() error("too many requests") end
+music("play_liked")
+assert(music("snapshot").cover==found[1].Art)
+music("stop")
+jarvis.fetch_async=nil
+music("play_liked")
+music("next")
+assert(music("snapshot").track.Art==thumb and sync_images==0)
+music("stop")
 jarvis.fetch=fetch
 disconnected=true
 music("search",{query="test"},true)

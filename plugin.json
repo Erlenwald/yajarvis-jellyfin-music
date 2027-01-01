@@ -1,7 +1,7 @@
 {
   "id": "jellyfin-music",
   "name": "Jellyfin",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Музыка из Jellyfin на самой колонке. Поиск, альбомы, исполнители, плейлисты и избранное.",
   "kind": "lua",
   "main": "main.lua",
