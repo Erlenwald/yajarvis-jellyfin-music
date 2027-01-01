@@ -20,6 +20,7 @@ jobs:
       - run: luac5.4 -p main.lua && lua5.4 tests/music.lua
       - run: python3 -m unittest discover -s tests
       - run: python3 package.py && unzip -t dist/jarvis-plugin.zip
+      - run: cd dist && sha256sum --check --strict SHA256SUMS
 
   publish:
     needs: test
@@ -32,10 +33,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Check version and build the catalog package
-        run: python3 package.py --release-tag "$GITHUB_REF_NAME"
+        run: |
+          python3 package.py --release-tag "$GITHUB_REF_NAME"
+          cd dist && sha256sum --check --strict SHA256SUMS
       - name: Publish the YaJarvis plugin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/jarvis-plugin.zip \
+          gh release create "$GITHUB_REF_NAME" dist/jarvis-plugin.zip dist/SHA256SUMS \
             --verify-tag --title "Jellyfin $GITHUB_REF_NAME" --generate-notes

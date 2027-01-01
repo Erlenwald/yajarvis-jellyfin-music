@@ -66,10 +66,11 @@ python3 install.py 192.168.50.10
 luac -p main.lua
 lua tests/music.lua
 python3 package.py
+(cd dist && sha256sum --check SHA256SUMS)
 ```
 
 Для другого сервера выполните `python3 package.py --server https://media.example.org/jellyfin`. Сборщик запишет разрешённый адрес и значение по умолчанию в манифест внутри ZIP. Пакет содержит только `main.lua` и `plugin.json`.
 
 ## Выпуск версии
 
-Обновите версию в `plugin.json` и в строке клиента Jellyfin в `main.lua`. После проверки отправьте коммит в `main` и создайте тег вида `vX.Y.Z` с той же версией. При отправке тега GitHub Actions запускает тесты и публикует обычный релиз с файлом `jarvis-plugin.zip`. Каталог читает манифест с тега. В темах репозитория должны оставаться `yajarvis-plugin` и `yajarvis-media`.
+Обновите версию в `plugin.json` и в строке клиента Jellyfin в `main.lua`. После проверки отправьте коммит в `main` и создайте тег вида `vX.Y.Z` с той же версией. При отправке тега GitHub Actions запускает тесты и публикует `jarvis-plugin.zip` вместе с `SHA256SUMS`. YaJarvis использует этот файл для проверки целостности при автоматическом обновлении. Каталог читает манифест с тега. В темах репозитория должны оставаться `yajarvis-plugin` и `yajarvis-media`.

@@ -1,5 +1,6 @@
 """Build the YaJarvis catalog ZIP or a local package for a single origin."""
 import argparse
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -46,4 +47,6 @@ with ZipFile(target, "w") as archive:
 with ZipFile(target) as archive:
     assert archive.testzip() is None
     assert {name: archive.read(name) for name in archive.namelist()} == files
+digest = hashlib.sha256(target.read_bytes()).hexdigest()
+target.with_name("SHA256SUMS").write_bytes(f"{digest}  {target.name}\n".encode("ascii"))
 print(target)
