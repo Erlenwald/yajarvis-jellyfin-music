@@ -18,6 +18,7 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update -qq && sudo apt-get install -y lua5.4
       - run: luac5.4 -p main.lua && lua5.4 tests/music.lua
+      - run: python3 -m unittest discover -s tests
       - run: python3 package.py && unzip -t dist/jarvis-plugin.zip
 
   publish:
