@@ -1,10 +1,11 @@
--- YaJarvis handles speech, mixing and output. Only this plugin talks to Jellyfin.
+-- YaJarvis handles speech, mixing and output. Artwork URLs never include a token.
 local source, name = "jellyfin-music", "Jellyfin"
 local device, base, session, pending
 local queue, history, liked, previous = {}, {}, {}, {}
 local current, generation, paused, offset, position, failure, mode
 local max_tracks = 1000
 local artist_index, refresh_at = nil, 0
+local cover_url, cover_data, cover_retry
 
 local function str(v)
   return type(v) == "string" and v or ""
@@ -37,6 +38,7 @@ end
 
 local function reset(message)
   jarvis.audio.stop()
+  cover_url, cover_data, cover_retry = nil, nil, nil
   current, generation, paused, offset, position = nil, nil, false, 0, 0
   queue, previous, failure = {}, {}, message or ""
 end
@@ -51,7 +53,7 @@ end
 
 local function request(path, params, method, body, anonymous)
   if not base then error("Сначала укажите адрес сервера Jellyfin в настройках.", 0) end
-  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.3"'
+  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.4"'
   if not anonymous then
     if not session then error("Подключите Jellyfin по коду в настройках плагина.", 0) end
     auth = auth .. ', Token="' .. session.token .. '"'
@@ -110,18 +112,49 @@ local function panel(req)
   return {message=message}
 end
 
+-- A track may have its own artwork or inherit it from its album.
+local function artwork(v)
+  local key = v.Id
+  local tag = type(v.ImageTags) == "table" and v.ImageTags.Primary or nil
+  if str(tag) == "" then tag = v.PrimaryImageTag end
+  if str(tag) == "" then key, tag = v.AlbumId, v.AlbumPrimaryImageTag end
+  if str(tag) == "" then key, tag = v.ParentPrimaryImageItemId, v.ParentPrimaryImageTag end
+  if str(tag) == "" or not str(key):match("^[%x%-]+$") or #key:gsub("%-", "") ~= 32 then return end
+  return base .. "/Items/" .. key .. "/Images/Primary?format=Jpg&maxWidth=320&maxHeight=320&quality=85&tag=" .. jarvis.urlencode(tag)
+end
+
+-- A local server URL may be unreachable from the panel or blocked by music_art.
+-- Keep only the current cover in memory, never a base64 string per queue item.
+local function now_cover(url)
+  if not url then return nil end
+  local now = jarvis.now()
+  if url == cover_url and (cover_data or now < cover_retry) then return cover_data or url end
+  cover_url, cover_data, cover_retry = url, nil, now + 60000
+  local ok, r = pcall(jarvis.fetch, url, {
+    method="GET", timeout_ms=1500, response_encoding="base64"
+  })
+  if ok and type(r) == "table" and r.ok then
+    local data = str(r.body_base64)
+    if #data <= 160 * 1024 and data:sub(1,4) == "/9j/" then
+      cover_data = "data:image/jpeg;base64," .. data
+    end
+  end
+  return cover_data or url
+end
+
 -- Only public track metadata goes to the panel, voice engine and queue.
 local function track(v)
   local artist = type(v.Artists) == "table" and table.concat(v.Artists, ", ") or str(v.AlbumArtist)
   local key = id(v.Id)
   if type(v.UserData) == "table" then liked[key] = v.UserData.IsFavorite == true or nil end
-  return {ID=key, Title=str(v.Name), Author=artist, Album=str(v.Album),
+  return {ID=key, Title=str(v.Name), Author=artist, Album=str(v.Album), Art=artwork(v),
           Duration=(tonumber(v.RunTimeTicks) or 0) / 10000000}
 end
 
 local function list(path, params, limit, convert)
   local result, total = {}, 0
-  params.enableImages, params.enableUserData = false, true
+  params.enableImages, params.enableUserData = true, true
+  params.enableImageTypes, params.imageTypeLimit = "Primary", 1
   local start = 0
   repeat
     params.startIndex, params.limit = start, math.min(100, limit - start)
@@ -153,7 +186,7 @@ local function groups(kind, search)
   end
   return list(path, params, search and 30 or 300, function(v)
     if kind == "playlist" and v.MediaType == "Video" then return end
-    return {ID=kind .. ":" .. id(v.Id), kind=kind, Title=str(v.Name), Author=str(v.AlbumArtist)}
+    return {ID=kind .. ":" .. id(v.Id), kind=kind, Title=str(v.Name), Author=str(v.AlbumArtist), Thumb=artwork(v)}
   end)
 end
 
@@ -413,6 +446,12 @@ local function snapshot()
   for i=1,math.min(50,#queue) do upcoming[i] = queue[i] end
   local s = state()
   s.source, s.source_name, s.track = source, name, s.cur
+  if current and current.Art then
+    s.cover = now_cover(current.Art)
+    s.track = {}
+    for k,v in pairs(current) do s.track[k] = v end
+    s.track.Art = s.cover
+  end
   s.album, s.error = current and current.Album or "", failure
   s.loading = current ~= nil and not paused and jarvis.audio.state().buffering == true
   s.next, s.queue, s.history = array(upcoming), #queue, array(history)

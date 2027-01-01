@@ -202,8 +202,48 @@ tick()
 assert(plugin.command(phrase)==nil)
 music("play",{query="рисин александрия"},true)
 assert(before==generation)
-jarvis.fetch=fetch
 music("stop")
+
+-- A separate image on track one, inherited art on track two, none on three.
+local album={Id=guid(20), Name="Album", ImageTags={Primary="album1"}}
+local own, inherited, bare=item(1),item(2),item(3)
+own.AlbumId, own.AlbumPrimaryImageTag, own.ImageTags=album.Id,"album1",{Primary="track1"}
+inherited.AlbumId, inherited.AlbumPrimaryImageTag, inherited.ImageTags=album.Id,"album1",{}
+local images, broken=0,false
+jarvis.fetch=function(url,opts)
+  if url:find("/Images/Primary",1,true) then
+    images=images+1
+    assert(opts.response_encoding=="base64" and not url:find("api_key",1,true))
+    if broken then error("image offline") end
+    return {ok=true,body_base64="/9j/"..(url:find("track1",1,true) and "AAAA" or "BBBB")}
+  end
+  assert(url:find("enableImages=true",1,true) and url:find("enableImageTypes=Primary",1,true))
+  local rows={}
+  if url:find("includeItemTypes=MusicAlbum",1,true) then rows={album}
+  elseif url:find("includeItemTypes=Audio",1,true) then rows={own,inherited,bare} end
+  return {ok=true,body={Items=rows,TotalRecordCount=#rows}}
+end
+local thumb=music("library").albums[1].Thumb
+assert(thumb:find("/base/Items/"..album.Id.."/Images/Primary",1,true))
+local found=music("search",{query="track"}).items
+assert(found[1].Art:find("/Items/"..own.Id.."/Images/Primary",1,true))
+assert(found[2].Art==thumb and not found[3].Art and images==0)
+music("play_liked")
+local snap=music("snapshot")
+assert(snap.cover=="data:image/jpeg;base64,/9j/AAAA" and snap.track.Art==snap.cover)
+assert(snap.next[1].Art==thumb and snap.history[1].Art==found[1].Art)
+assert(music("snapshot").cover==snap.cover and images==1)
+music("next")
+assert(music("snapshot").cover=="data:image/jpeg;base64,/9j/BBBB" and images==2)
+music("next")
+assert(not music("snapshot").cover and not music("snapshot").track.Art)
+broken=true
+music("play_liked")
+assert(music("snapshot").cover==found[1].Art and music("state").playing)
+assert(music("snapshot").track.Art==found[1].Art and images==3)
+music("stop")
+assert(not music("snapshot").cover)
+jarvis.fetch=fetch
 disconnected=true
 music("search",{query="test"},true)
 disconnected=false
