@@ -8,8 +8,8 @@ local artist_index, refresh_at = nil, 0
 local covers = {}
 local thumb_limit, jpeg_limit = 2 * 1024 * 1024, 12 * 1024
 
-local function new_thumbnails()
-  return {slots={}, jobs={}, index=1, bytes=0}
+local function new_thumbnails(catalog)
+  return {catalog=catalog or {albums={}, urls={}}, slots={}, jobs={}, index=1, bytes=0}
 end
 local thumbnails, thumb_requests = new_thumbnails(), 0
 
@@ -60,7 +60,7 @@ end
 
 local function request(path, params, method, body, anonymous)
   if not base then error("Сначала укажите адрес сервера Jellyfin в настройках.", 0) end
-  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.7"'
+  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.8"'
   if not anonymous then
     if not session then error("Подключите Jellyfin по коду в настройках плагина.", 0) end
     auth = auth .. ', Token="' .. session.token .. '"'
@@ -166,6 +166,19 @@ end
 
 -- The panel blocks cross-origin HTTP images. Its initial library request
 -- primes the cache before it asks for the collection shown in the player.
+local function thumbnail(cache, url, refresh)
+  if not url then return end
+  if cache.slots[url] then return cache.slots[url] end
+  local slot = thumbnails.slots[url] or {}
+  cache.slots[url] = slot
+  if slot.data then
+    cache.bytes = cache.bytes + #slot.data
+  elseif not slot.loading and (refresh or jarvis.now() >= (slot.retry or 0)) then
+    cache.jobs[#cache.jobs+1] = url
+  end
+  return slot
+end
+
 local function load_thumbnails()
   local cache = thumbnails
   while thumb_requests < 3 and cache.jobs[cache.index] and cache.bytes + jpeg_limit <= thumb_limit do
@@ -228,10 +241,11 @@ local function list(path, params, limit, convert)
   return result, total
 end
 
-local function tracks(params, limit, path)
+local function tracks(params, limit, path, convert)
+  convert = convert or track
   if not path then params.recursive, params.includeItemTypes = true, "Audio" end
   return list(path or "/Items", params, limit or max_tracks, function(v)
-    if v.Type == "Audio" then return track(v) end
+    if v.Type == "Audio" then return convert(v) end
   end)
 end
 
@@ -253,22 +267,13 @@ local function library(refresh)
                   artists=array(groups("artist")), liked=true}
   if not jarvis.fetch_async or not base:match("^http://") then return result end
   local cache = new_thumbnails()
-  local now = jarvis.now()
   for _, items in ipairs({result.albums, result.playlists, result.artists}) do
     for _, item in ipairs(items) do
-      local url = item.Thumb
-      if url then
-        local slot = cache.slots[url] or thumbnails.slots[url] or {}
-        if not cache.slots[url] then
-          cache.slots[url] = slot
-          if slot.data then
-            cache.bytes = cache.bytes + #slot.data
-          elseif not slot.loading and (refresh or now >= (slot.retry or 0)) then
-            cache.jobs[#cache.jobs+1] = url
-          end
-        end
-        item.Thumb = slot.data
-      end
+      local catalog = cache.catalog
+      if item.kind == "album" then catalog.albums[item.ID] = item.Thumb end
+      catalog.urls[#catalog.urls+1] = item.Thumb
+      local slot = thumbnail(cache, item.Thumb, refresh)
+      item.Thumb = slot and slot.data
     end
   end
   thumbnails = cache
@@ -276,13 +281,46 @@ local function library(refresh)
   return result
 end
 
-local function group_tracks(key, limit)
-  if key == "liked" then return tracks({isFavorite=true, sortBy="SortName"}) end
+local function group_tracks(key, limit, convert)
+  if key == "liked" then return tracks({isFavorite=true, sortBy="SortName"}, nil, nil, convert) end
   local kind, value = key:match("^(%a+):(.+)$")
-  if kind == "artist" then return tracks({artistIds=id(value), sortBy="Album,ParentIndexNumber,IndexNumber"}, limit) end
-  if kind == "album" then return tracks({parentId=id(value), sortBy="ParentIndexNumber,IndexNumber"}, limit) end
-  if kind == "playlist" then return tracks({}, max_tracks, "/Playlists/" .. id(value) .. "/Items") end
+  if kind == "artist" then return tracks({artistIds=id(value), sortBy="Album,ParentIndexNumber,IndexNumber"}, limit, nil, convert) end
+  if kind == "album" then return tracks({parentId=id(value), sortBy="ParentIndexNumber,IndexNumber"}, limit, nil, convert) end
+  if kind == "playlist" then return tracks({}, max_tracks, "/Playlists/" .. id(value) .. "/Items", convert) end
   error("Неизвестная подборка Jellyfin.", 0)
+end
+
+-- Render only panel rows here. Playback keeps its original 320px track URLs.
+local function playlist_items(a)
+  local key = str(a.id)
+  if not jarvis.fetch_async or not base or not base:match("^http://") then
+    local items, total = group_tracks(key)
+    return {items=array(items), tracks=array(items), total=total}
+  end
+  local cache = new_thumbnails(thumbnails.catalog)
+  local albums = cache.catalog.albums
+  -- The host serializes both aliases, including repeated copies of the same JPEG.
+  local remaining, waiting = thumb_limit, false
+  local items, total = group_tracks(key, nil, function(v)
+    local row = track(v)
+    row.Art = nil
+    local url = albums[key] or albums["album:" .. str(v.AlbumId)] or artwork(v, true)
+    local slot = thumbnail(cache, url, a.refresh)
+    if slot and slot.data and 2 * #slot.data <= remaining then
+      row.Art = slot.data
+      remaining = remaining - 2 * #slot.data
+    elseif slot and slot.loading then
+      waiting = true
+    end
+    return row
+  end)
+  -- Prioritize visible rows, keep the catalog, and drop the previous list's extras.
+  waiting = waiting or #cache.jobs > 0
+  for _, url in ipairs(cache.catalog.urls) do thumbnail(cache, url) end
+  thumbnails = cache
+  load_thumbnails()
+  -- YaJarvis re-reads partial lists while the user keeps the tab open.
+  return {items=array(items), tracks=array(items), total=total, partial=waiting and thumb_requests > 0}
 end
 
 local function clean(q)
@@ -624,8 +662,7 @@ local function run(op, a)
   if op == "snapshot" then return snapshot() end
   if op == "library" then return library(a.refresh) end
   if op == "playlist_items" or op == "playlist_tracks" then
-    local items, total = group_tracks(str(a.id))
-    return {items=array(items), tracks=array(items), total=total}
+    return playlist_items(a)
   end
   if op == "search" then
     return {items=array(select_tracks(op,a))}

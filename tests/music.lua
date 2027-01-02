@@ -238,6 +238,8 @@ local albums={album}
 for i=2,9 do albums[i]={Id=guid(19+i),Name="Album "..i, ImageTags={Primary="album"..i}} end
 local artist={Id=guid(35),Name="Artist",PrimaryImageTag="artist"}
 local playlist={Id=guid(36),Name="Playlist",ImageTags={Primary="playlist"}}
+local panel_rows
+local album_key="album:"..album.Id
 jarvis.fetch_async=function(url,opts,done)
   assert(url:find("/Images/Primary",1,true) and not url:find("api_key",1,true))
   assert(opts.response_encoding=="base64" and opts.timeout_ms==1500)
@@ -259,7 +261,9 @@ jarvis.fetch=function(url,opts)
   if url:find("includeItemTypes=MusicAlbum",1,true) then rows=albums
   elseif url:find("includeItemTypes=Playlist",1,true) then rows={playlist}
   elseif url:find("/Artists",1,true) then rows={artist}
-  elseif url:find("includeItemTypes=Audio",1,true) then rows={own,inherited,bare} end
+  elseif url:find("includeItemTypes=Audio",1,true) or url:find("/Playlists/",1,true) then
+    rows=panel_rows or {own,inherited,bare}
+  end
   return {ok=true,body={Items=rows,TotalRecordCount=#rows}}
 end
 -- YaJarvis preloads the sidebar, then asks for the library on tab open.
@@ -268,6 +272,8 @@ local catalog=music("library")
 assert(#catalog.albums==9 and not catalog.albums[1].Thumb and #thumbs==3)
 assert(thumbs[1].url:find("/base/Items/"..album.Id.."/Images/Primary",1,true))
 music("library")
+local cold=music("playlist_items",{id=album_key})
+assert(cold.partial and #cold.tracks==3 and not cold.tracks[1].Art)
 assert(#thumbs==3 and #images==0)
 local found=music("search",{query="track"}).items
 assert(found[1].Art:find("/Items/"..own.Id.."/Images/Primary",1,true))
@@ -294,6 +300,26 @@ for i=1,9 do
   assert(catalog.albums[i].Thumb==jpeg..string.format("%04d",i))
 end
 assert(catalog.playlists[1].Thumb==jpeg.."0010" and catalog.artists[1].Thumb==jpeg.."0011")
+-- All twelve rows reuse the selected album, even with a track-specific tag
+-- or with no image metadata on the individual songs.
+panel_rows={own,inherited,bare}
+for i=4,12 do panel_rows[i]=item(i) end
+local opened=music("playlist_items",{id=album_key})
+assert(not opened.partial and opened.total==12 and #opened.tracks==12)
+for i=1,12 do
+  assert(opened.tracks[i].Art==catalog.albums[1].Thumb and opened.items[i].Art==opened.tracks[i].Art)
+  assert(opened.tracks[i].ID==guid(i))
+end
+-- Mixed collections must match by album ID, even for identical album names.
+local other=item(4)
+other.AlbumId=albums[2].Id
+panel_rows={own,other,bare}
+for _,key in ipairs({"artist:"..artist.Id,"playlist:"..playlist.Id,"liked"}) do
+  local mixed=music("playlist_tracks",{id=key})
+  assert(mixed.tracks[1].Art==jpeg.."0001" and mixed.tracks[2].Art==jpeg.."0002")
+  assert(not mixed.tracks[3].Art and not mixed.partial)
+end
+panel_rows=nil
 assert(#thumbs==11 and sync_images==0)
 images[2].done({ok=true,body_base64="/9j/BBBB"})
 assert(music("snapshot").cover==jpeg.."BBBB" and #images==2)
@@ -326,6 +352,7 @@ album.ImageTags.Primary="changed"
 albums[2].ImageTags={}
 catalog=music("library")
 assert(not catalog.albums[1].Thumb and not catalog.albums[2].Thumb and #thumbs==12)
+assert(not music("playlist_items",{id=album_key}).tracks[1].Art)
 assert(thumbs[12].url:find("tag=changed",1,true))
 thumbs[12].done({ok=false,status=404})
 assert(not music("library").albums[1].Thumb and #thumbs==12)
@@ -335,6 +362,7 @@ assert(not music("library").albums[1].Thumb and #thumbs==13)
 music("library",{refresh=true})
 thumbs[14].done({ok=true,body_base64="/9j/GOOD"})
 assert(music("library").albums[1].Thumb==jpeg.."GOOD")
+assert(music("playlist_items",{id=album_key}).tracks[1].Art==jpeg.."GOOD")
 -- Discard an old callback even if the same user and image URL return.
 album.ImageTags.Primary="another"
 music("library")
@@ -358,6 +386,7 @@ assert(music("snapshot").cover==found[1].Art)
 music("stop")
 jarvis.fetch_async=nil
 assert(music("library").albums[1].Thumb:find("http://example.test/base/Items/"..album.Id,1,true))
+assert(music("playlist_items",{id=album_key}).tracks[1].Art==found[1].Art)
 music("play_liked")
 music("next")
 assert(music("snapshot").track.Art==thumb and sync_images==0)
@@ -382,5 +411,24 @@ jarvis.fetch, jarvis.fetch_async=media_fetch,async_fetch
 plugin=dofile("main.lua")
 plugin.init()
 assert(music("library").albums[1].Thumb:find("https://example.test/base/Items/"..album.Id,1,true))
+assert(music("playlist_items",{id=album_key}).tracks[1].Art:find("https://example.test/base/Items/"..own.Id,1,true))
 assert(#thumbs==18 and sync_images==0)
+
+-- A list can also be opened before the catalog, or have an unlisted album.
+jarvis.settings.server=server
+storage.login={server="http://example.test/base",token="mocktoken",user=guid(20)}
+plugin=dofile("main.lua")
+plugin.init()
+panel_rows={inherited,inherited,bare}
+local direct=music("playlist_items",{id=album_key})
+assert(direct.partial and not direct.tracks[1].Art and #thumbs==19)
+thumbs[19].done({ok=true,body_base64="/9j/COLD"})
+direct=music("playlist_items",{id=album_key})
+assert(not direct.partial and direct.tracks[1].Art==jpeg.."COLD" and direct.tracks[2].Art==jpeg.."COLD")
+assert(not direct.tracks[3].Art and #thumbs==19)
+panel_rows={own}
+assert(music("playlist_items",{id="liked"}).partial and #thumbs==20)
+thumbs[20].done({ok=false,status=404})
+local broken=music("playlist_items",{id="liked"})
+assert(not broken.partial and not broken.tracks[1].Art and #thumbs==20 and sync_images==0)
 print("Music contract tests OK")
