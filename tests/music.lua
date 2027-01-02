@@ -236,8 +236,17 @@ inherited.AlbumId, inherited.AlbumPrimaryImageTag, inherited.ImageTags=album.Id,
 local images, thumbs, sync_images={},{},0
 local albums={album}
 for i=2,9 do albums[i]={Id=guid(19+i),Name="Album "..i, ImageTags={Primary="album"..i}} end
-local artist={Id=guid(35),Name="Artist",PrimaryImageTag="artist"}
-local playlist={Id=guid(36),Name="Playlist",ImageTags={Primary="playlist"}}
+local artist={Id=guid(35),Name="Artist",PrimaryImageTag="artist",SongCount=95,ChildCount=104,AlbumCount=9}
+local playlist={Id=guid(36),Name="Playlist",ImageTags={Primary="playlist"},ChildCount=4}
+local favorites, library_calls=23,0
+album.RecursiveItemCount,album.ChildCount=12,2
+albums[2].ChildCount=1
+albums[3].ChildCount=0
+albums[4].ChildCount=21
+albums[5].ChildCount=111
+albums[6].ChildCount=124
+albums[7].ChildCount=-1
+albums[8].ChildCount="many"
 local panel_rows
 local album_key="album:"..album.Id
 jarvis.fetch_async=function(url,opts,done)
@@ -252,15 +261,28 @@ jarvis.fetch_async=function(url,opts,done)
   end
 end
 jarvis.fetch=function(url,opts)
+  library_calls=library_calls+1
   if url:find("/Images/Primary",1,true) then
     sync_images=sync_images+1
     error("blocking image request")
   end
+  if url:find("isFavorite=true",1,true) and url:find("limit=0",1,true) then
+    assert(url:find("enableImages=false",1,true) and url:find("includeItemTypes=Audio",1,true))
+    assert(url:find("userId="..guid(20),1,true) and url:find("enableTotalRecordCount=true",1,true))
+    if favorites==nil then return {ok=false,status=503} end
+    return {ok=true,body={Items={},TotalRecordCount=favorites}}
+  end
   assert(url:find("enableImages=true",1,true) and url:find("enableImageTypes=Primary",1,true))
   local rows={}
-  if url:find("includeItemTypes=MusicAlbum",1,true) then rows=albums
-  elseif url:find("includeItemTypes=Playlist",1,true) then rows={playlist}
-  elseif url:find("/Artists",1,true) then rows={artist}
+  if url:find("includeItemTypes=MusicAlbum",1,true) then
+    assert(url:find("fields=RecursiveItemCount,ChildCount",1,true))
+    rows=albums
+  elseif url:find("includeItemTypes=Playlist",1,true) then
+    assert(url:find("fields=ChildCount",1,true))
+    rows={playlist}
+  elseif url:find("/Artists",1,true) then
+    if url:find("fields=ItemCounts",1,true) then rows={artist}
+    else rows={{Id=artist.Id,Name=artist.Name}} end
   elseif url:find("includeItemTypes=Audio",1,true) or url:find("/Playlists/",1,true) then
     rows=panel_rows or {own,inherited,bare}
   end
@@ -269,6 +291,19 @@ end
 -- YaJarvis preloads the sidebar, then asks for the library on tab open.
 -- Its CSP forbids direct HTTP images from another origin.
 local catalog=music("library")
+assert(library_calls==4 and catalog.liked and catalog.liked_count==23)
+assert(catalog.artists[1].Count=="95 треков" and catalog.playlists[1].Count=="4 трека")
+for i,label in ipairs({"12 треков","1 трек","0 треков","21 трек","111 треков","124 трека"}) do
+  assert(catalog.albums[i].Count==label,label)
+end
+for i=7,9 do assert(catalog.albums[i].Count==nil) end
+favorites,artist.SongCount=0,nil
+local refreshed=music("library",{refresh=true})
+assert(refreshed.liked_count==0 and not refreshed.artists[1].Count)
+favorites=nil
+local unavailable=music("library")
+assert(unavailable.liked and not unavailable.liked_count and #unavailable.albums==9)
+favorites,artist.SongCount=23,95
 assert(#catalog.albums==9 and not catalog.albums[1].Thumb and #thumbs==3)
 assert(thumbs[1].url:find("/base/Items/"..album.Id.."/Images/Primary",1,true))
 music("library")
@@ -283,7 +318,8 @@ music("play_liked")
 audio.pos=37
 local snap=music("snapshot")
 assert(snap.pos==37 and snap.cover==found[1].Art and snap.track.Art==snap.cover)
-assert(snap.next[1].Art==thumb and snap.history[1].Art==found[1].Art)
+assert(not snap.next[1].Art and not snap.history[1].Art)
+assert(not music("state").cur.Art and music("state").cover==found[1].Art)
 assert(#images==2 and images[1].url==snap.cover and images[2].url==thumb)
 
 -- Both requests are pending. A skip must already expose the new clock and title.
@@ -331,6 +367,9 @@ assert(#images==3 and snap.pos==0 and snap.track.Title=="Track 1" and snap.cover
 images[3].done({ok=true,body_base64="/9j/AAAA"})
 snap=music("snapshot")
 assert(snap.cover==jpeg.."AAAA" and snap.track.Art==snap.cover and snap.cur.Art==found[1].Art)
+assert(snap.next[1].Art==jpeg.."0001" and not snap.next[2].Art)
+assert(snap.history[1].Art==jpeg.."0001" and snap.history[2].Art==jpeg.."0001")
+assert(#thumbs==11 and #images==3)
 
 -- Automatic advance uses the preloaded image, then clears it on a bare track.
 audio.pos, audio.ended=60,true
@@ -388,6 +427,7 @@ jarvis.fetch_async=nil
 assert(music("library").albums[1].Thumb:find("http://example.test/base/Items/"..album.Id,1,true))
 assert(music("playlist_items",{id=album_key}).tracks[1].Art==found[1].Art)
 music("play_liked")
+assert(music("snapshot").next[1].Art==thumb and music("snapshot").history[1].Art==found[1].Art)
 music("next")
 assert(music("snapshot").track.Art==thumb and sync_images==0)
 music("stop")
@@ -412,6 +452,9 @@ plugin=dofile("main.lua")
 plugin.init()
 assert(music("library").albums[1].Thumb:find("https://example.test/base/Items/"..album.Id,1,true))
 assert(music("playlist_items",{id=album_key}).tracks[1].Art:find("https://example.test/base/Items/"..own.Id,1,true))
+music("play_liked")
+assert(music("snapshot").next[1].Art:match("^https://") and music("snapshot").history[1].Art:match("^https://"))
+music("stop")
 assert(#thumbs==18 and sync_images==0)
 
 -- A list can also be opened before the catalog, or have an unlisted album.
@@ -431,4 +474,51 @@ assert(music("playlist_items",{id="liked"}).partial and #thumbs==20)
 thumbs[20].done({ok=false,status=404})
 local broken=music("playlist_items",{id="liked"})
 assert(not broken.partial and not broken.tracks[1].Art and #thumbs==20 and sync_images==0)
+
+-- Playback by voice before the first library request. The core records
+-- state.cur, then combines it with snapshot.history by ID and timestamp.
+plugin=dofile("main.lua")
+plugin.init()
+local now=1700000000000
+jarvis.now=function() return now end
+local second=item(4)
+second.AlbumId,second.AlbumPrimaryImageTag=albums[2].Id,"album2"
+panel_rows={inherited,second,bare}
+local reply=plugin.music{op="play_liked"}
+assert(not reply.error and not reply.state.cur.Art and reply.state.cover==thumb)
+local launched=reply.state.cur.Updated
+now,audio.pos=now+500,0.5
+snap=music("snapshot")
+assert(#thumbs==22 and not snap.next[1].Art and not snap.history[1].Art)
+assert(snap.history[1].Updated>launched and snap.pos==0.5)
+assert(thumbs[21].url:find(second.AlbumId,1,true) and thumbs[22].url:find(album.Id,1,true))
+music("queue_move",{index=0,to=1,expected=second.Id,target=bare.Id})
+assert(music("snapshot").next[2].ID==second.Id and #thumbs==22)
+thumbs[22].done({ok=true,body_base64="/9j/HIST"})
+thumbs[21].done({ok=true,body_base64="/9j/NEXT"})
+snap=music("snapshot")
+assert(snap.queue==2 and not snap.next[1].Art and snap.next[2].Art==jpeg.."NEXT")
+assert(snap.history[1].Art==jpeg.."HIST" and snap.track.Art==thumb)
+music("queue_play",{index=1,expected=second.Id})
+snap=music("snapshot")
+assert(snap.history[2].Art==jpeg.."HIST" and snap.history[1].Art==jpeg.."NEXT")
+assert(snap.track.Art:find("maxWidth=320",1,true) and not music("state").cur.Art)
+music("stop")
+assert(music("snapshot").history[2].Art==jpeg.."HIST" and #thumbs==22)
+
+-- Same scale as a 95-track artist queue. No new JPEGs per snapshot.
+panel_rows={}
+for i=1,95 do
+  local song=item(100+i)
+  song.AlbumId,song.AlbumPrimaryImageTag=album.Id,"album1"
+  panel_rows[i]=song
+end
+music("play_liked")
+snap=music("snapshot")
+assert(snap.queue==94 and #snap.next==50)
+for i,t in ipairs(snap.next) do assert(t.ID==panel_rows[i+1].Id and t.Art==jpeg.."HIST") end
+for i=1,30 do music("next") end
+snap=music("snapshot")
+assert(snap.queue==64 and #snap.history==30 and #thumbs==22 and sync_images==0)
+for i,t in ipairs(snap.history) do assert(t.ID==panel_rows[32-i].Id and t.Art==jpeg.."HIST") end
 print("Music contract tests OK")

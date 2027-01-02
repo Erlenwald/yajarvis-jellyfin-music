@@ -7,6 +7,8 @@ local max_tracks = 1000
 local artist_index, refresh_at = nil, 0
 local covers = {}
 local thumb_limit, jpeg_limit = 2 * 1024 * 1024, 12 * 1024
+local cover_size = "maxWidth=320&maxHeight=320&quality=85"
+local thumb_size = "maxWidth=64&maxHeight=64&quality=75"
 
 local function new_thumbnails(catalog)
   return {catalog=catalog or {albums={}, urls={}}, slots={}, jobs={}, index=1, bytes=0}
@@ -60,7 +62,7 @@ end
 
 local function request(path, params, method, body, anonymous)
   if not base then error("Сначала укажите адрес сервера Jellyfin в настройках.", 0) end
-  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.8"'
+  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.9"'
   if not anonymous then
     if not session then error("Подключите Jellyfin по коду в настройках плагина.", 0) end
     auth = auth .. ', Token="' .. session.token .. '"'
@@ -127,7 +129,7 @@ local function artwork(v, small)
   if str(tag) == "" then key, tag = v.AlbumId, v.AlbumPrimaryImageTag end
   if str(tag) == "" then key, tag = v.ParentPrimaryImageItemId, v.ParentPrimaryImageTag end
   if str(tag) == "" or not str(key):match("^[%x%-]+$") or #key:gsub("%-", "") ~= 32 then return end
-  local size = small and "maxWidth=64&maxHeight=64&quality=75" or "maxWidth=320&maxHeight=320&quality=85"
+  local size = small and thumb_size or cover_size
   return base .. "/Items/" .. key .. "/Images/Primary?format=Jpg&" .. size .. "&tag=" .. jarvis.urlencode(tag)
 end
 
@@ -166,6 +168,10 @@ end
 
 -- The panel blocks cross-origin HTTP images. Its initial library request
 -- primes the cache before it asks for the collection shown in the player.
+local function inline_art()
+  return jarvis.fetch_async and base and base:match("^http://")
+end
+
 local function thumbnail(cache, url, refresh)
   if not url then return end
   if cache.slots[url] then return cache.slots[url] end
@@ -213,12 +219,25 @@ local function load_thumbnails()
   end
 end
 
+-- Playlist and queue snapshots can arrive interleaved. Retain the other
+-- view's images and in-flight requests, but not every list ever opened.
+local function use_row_cache(cache, view, other)
+  cache[view] = {}
+  for url in pairs(cache.slots) do cache[view][#cache[view]+1] = url end
+  cache[other] = thumbnails[other]
+  for _, url in ipairs(cache[other] or {}) do thumbnail(cache, url) end
+  for _, url in ipairs(cache.catalog.urls) do thumbnail(cache, url) end
+  thumbnails = cache
+  load_thumbnails()
+end
+
 -- Only public track metadata goes to the panel, voice engine and queue.
 local function track(v)
   local artist = type(v.Artists) == "table" and table.concat(v.Artists, ", ") or str(v.AlbumArtist)
   local key = id(v.Id)
   if type(v.UserData) == "table" then liked[key] = v.UserData.IsFavorite == true or nil end
   return {ID=key, Title=str(v.Name), Author=artist, Album=str(v.Album), Art=artwork(v),
+          AlbumID=type(v.AlbumId)=="string" and v.AlbumId or nil,
           Duration=(tonumber(v.RunTimeTicks) or 0) / 10000000}
 end
 
@@ -249,8 +268,28 @@ local function tracks(params, limit, path, convert)
   end)
 end
 
-local function groups(kind, search)
-  local params = {searchTerm=search, sortBy="SortName"}
+local function count_value(value)
+  local n = math.tointeger(value)
+  if n and n >= 0 then return n end
+end
+
+local function track_count(kind, v)
+  -- Artist ChildCount can include albums and videos as well as songs.
+  local n = count_value(v.SongCount)
+  if kind == "album" then n = n or count_value(v.RecursiveItemCount) or count_value(v.ChildCount) end
+  if kind == "playlist" then n = n or count_value(v.ChildCount) end
+  if not n then return end
+  local last, pair = n % 10, n % 100
+  local word = "треков"
+  if pair < 11 or pair > 14 then
+    if last == 1 then word = "трек"
+    elseif last >= 2 and last <= 4 then word = "трека" end
+  end
+  return n .. " " .. word
+end
+
+local function groups(kind, search, fields)
+  local params = {searchTerm=search, sortBy="SortName", fields=fields}
   local path = kind == "artist" and "/Artists" or "/Items"
   if kind ~= "artist" then
     params.recursive = true
@@ -258,14 +297,21 @@ local function groups(kind, search)
   end
   return list(path, params, search and 30 or 300, function(v)
     if kind == "playlist" and v.MediaType == "Video" then return end
-    return {ID=kind .. ":" .. id(v.Id), kind=kind, Title=str(v.Name), Author=str(v.AlbumArtist), Thumb=artwork(v, true)}
+    return {ID=kind .. ":" .. id(v.Id), kind=kind, Title=str(v.Name), Author=str(v.AlbumArtist),
+            Thumb=artwork(v, true), Count=fields and track_count(kind, v)}
   end)
 end
 
 local function library(refresh)
-  local result = {playlists=array(groups("playlist")), albums=array(groups("album")),
-                  artists=array(groups("artist")), liked=true}
-  if not jarvis.fetch_async or not base:match("^http://") then return result end
+  local result = {playlists=array(groups("playlist", nil, "ChildCount")),
+                  albums=array(groups("album", nil, "RecursiveItemCount,ChildCount")),
+                  artists=array(groups("artist", nil, "ItemCounts")), liked=true}
+  -- Ask for the total only. The local liked table contains just the tracks seen so far.
+  local ok, favorites = pcall(request, "/Items", {recursive=true, includeItemTypes="Audio",
+    isFavorite=true, limit=0, enableTotalRecordCount=true, enableImages=false, enableUserData=false})
+  if ok then result.liked_count = count_value(favorites.TotalRecordCount)
+  elseif not session then error(favorites, 0) end
+  if not inline_art() then return result end
   local cache = new_thumbnails()
   for _, items in ipairs({result.albums, result.playlists, result.artists}) do
     for _, item in ipairs(items) do
@@ -293,7 +339,7 @@ end
 -- Render only panel rows here. Playback keeps its original 320px track URLs.
 local function playlist_items(a)
   local key = str(a.id)
-  if not jarvis.fetch_async or not base or not base:match("^http://") then
+  if not inline_art() then
     local items, total = group_tracks(key)
     return {items=array(items), tracks=array(items), total=total}
   end
@@ -316,9 +362,7 @@ local function playlist_items(a)
   end)
   -- Prioritize visible rows, keep the catalog, and drop the previous list's extras.
   waiting = waiting or #cache.jobs > 0
-  for _, url in ipairs(cache.catalog.urls) do thumbnail(cache, url) end
-  thumbnails = cache
-  load_thumbnails()
+  use_row_cache(cache, "list", "recent")
   -- YaJarvis re-reads partial lists while the user keeps the tab open.
   return {items=array(items), tracks=array(items), total=total, partial=waiting and thumb_requests > 0}
 end
@@ -570,6 +614,11 @@ local function poll()
   if not current or paused then return end
   local s = jarvis.audio.state()
   if s.generation ~= generation then return end
+  -- The core merges earlier history (possibly with old HTTP links) by Updated.
+  -- Timestamp the first actual progress, not just the request to start a stream.
+  if position == 0 and (s.pos or 0) > 0 and current == history[1] and inline_art() then
+    current.Updated = jarvis.now()
+  end
   position = offset + (s.pos or 0)
   if str(s.error) ~= "" then
     reset("Ошибка потока Jellyfin. Проверьте подключение и разрешение на перекодирование.")
@@ -579,30 +628,64 @@ local function poll()
   end
 end
 
-local function state()
+local function with_art(t, art)
+  local row = {}
+  for k,v in pairs(t) do row[k] = v end
+  row.Art = art
+  return row
+end
+
+local function state(for_panel)
   local status = failure ~= "" and failure or "Сейчас ничего не играет"
   if current then status = (paused and "На паузе " or "Играет ") .. current.Author .. " — " .. current.Title end
+  -- YaJarvis saves cur.Art in its history file. Keep HTTP links and JPEGs out
+  -- of that field so the merged history can use the live plugin thumbnails.
+  local cover = not for_panel and inline_art() and current and current.Art or nil
   return {active=current~=nil, paused=paused, playing=current~=nil and not paused,
-    cur=current or {}, pos=position, dur=current and current.Duration or 0,
+    cur=cover and with_art(current, nil) or current or {}, cover=cover,
+    pos=position, dur=current and current.Duration or 0,
     ["repeat"]=mode=="one", status=status}
 end
 
+local function snapshot_lists()
+  local cache = inline_art() and new_thumbnails(thumbnails.catalog)
+  local function rows(items, limit)
+    local result = {}
+    for i=1,math.min(limit,#items) do
+      local t = items[i]
+      if cache then
+        local url = cache.catalog.albums["album:" .. str(t.AlbumID)]
+        if not url and t.Art then url = t.Art:gsub(cover_size, thumb_size, 1) end
+        local slot = thumbnail(cache, url)
+        result[i] = with_art(t, slot and slot.data)
+      else
+        result[i] = t
+      end
+    end
+    return array(result)
+  end
+  local upcoming, recent = rows(queue, 50), rows(history, 30)
+  if cache and #cache.jobs > 0 and thumbnails.bytes + jpeg_limit <= thumb_limit then
+    -- A voice command may start playback before the panel requests the library.
+    use_row_cache(cache, "recent", "list")
+  end
+  return upcoming, recent
+end
+
 local function snapshot()
-  local ids, upcoming = {}, {}
+  local ids = {}
   for key in pairs(liked) do ids[#ids+1] = key end
-  for i=1,math.min(50,#queue) do upcoming[i] = queue[i] end
-  local s = state()
+  local s = state(true)
   s.source, s.source_name, s.track = source, name, s.cur
   if current and current.Art then
     local slot = covers[current.Art]
     s.cover = slot and slot.data or current.Art
-    s.track = {}
-    for k,v in pairs(current) do s.track[k] = v end
-    s.track.Art = s.cover
+    s.track = with_art(current, s.cover)
   end
   s.album, s.error = current and current.Album or "", failure
   s.loading = current ~= nil and not paused and jarvis.audio.state().buffering == true
-  s.next, s.queue, s.history = array(upcoming), #queue, array(history)
+  s.next, s.history = snapshot_lists()
+  s.queue = #queue
   s.liked, s.liked_ids, s.can_like = current and liked[current.ID] or false, array(ids), true
   s.can_reorder, s.repeat_mode = true, mode
   return s
