@@ -6,6 +6,12 @@ local current, generation, paused, offset, position, failure, mode
 local max_tracks = 1000
 local artist_index, refresh_at = nil, 0
 local covers = {}
+local thumb_limit, jpeg_limit = 2 * 1024 * 1024, 12 * 1024
+
+local function new_thumbnails()
+  return {slots={}, jobs={}, index=1, bytes=0}
+end
+local thumbnails, thumb_requests = new_thumbnails(), 0
 
 local function str(v)
   return type(v) == "string" and v or ""
@@ -45,6 +51,7 @@ end
 
 local function clear_session()
   reset()
+  thumbnails = new_thumbnails()
   artist_index, refresh_at = nil, 0
   session, pending, history, liked, mode = nil, nil, {}, {}, "off"
   jarvis.store.set("login", nil)
@@ -53,7 +60,7 @@ end
 
 local function request(path, params, method, body, anonymous)
   if not base then error("Сначала укажите адрес сервера Jellyfin в настройках.", 0) end
-  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.6"'
+  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.7"'
   if not anonymous then
     if not session then error("Подключите Jellyfin по коду в настройках плагина.", 0) end
     auth = auth .. ', Token="' .. session.token .. '"'
@@ -113,14 +120,23 @@ local function panel(req)
 end
 
 -- A track may have its own artwork or inherit it from its album.
-local function artwork(v)
+local function artwork(v, small)
   local key = v.Id
   local tag = type(v.ImageTags) == "table" and v.ImageTags.Primary or nil
   if str(tag) == "" then tag = v.PrimaryImageTag end
   if str(tag) == "" then key, tag = v.AlbumId, v.AlbumPrimaryImageTag end
   if str(tag) == "" then key, tag = v.ParentPrimaryImageItemId, v.ParentPrimaryImageTag end
   if str(tag) == "" or not str(key):match("^[%x%-]+$") or #key:gsub("%-", "") ~= 32 then return end
-  return base .. "/Items/" .. key .. "/Images/Primary?format=Jpg&maxWidth=320&maxHeight=320&quality=85&tag=" .. jarvis.urlencode(tag)
+  local size = small and "maxWidth=64&maxHeight=64&quality=75" or "maxWidth=320&maxHeight=320&quality=85"
+  return base .. "/Items/" .. key .. "/Images/Primary?format=Jpg&" .. size .. "&tag=" .. jarvis.urlencode(tag)
+end
+
+local function jpeg(r, limit)
+  if type(r) ~= "table" or not r.ok then return end
+  local data = str(r.body_base64)
+  if #data <= limit and data:sub(1,4) == "/9j/" then
+    return "data:image/jpeg;base64," .. data
+  end
 end
 
 -- Never wait for a JPEG in a player request. Older hosts use the public URL.
@@ -134,11 +150,7 @@ local function warm_cover(url)
   pcall(jarvis.fetch_async, url, {
     method="GET", timeout_ms=1500, response_encoding="base64"
   }, function(r)
-    if covers[url] ~= slot or type(r) ~= "table" or not r.ok then return end
-    local data = str(r.body_base64)
-    if #data <= 160 * 1024 and data:sub(1,4) == "/9j/" then
-      slot.data = "data:image/jpeg;base64," .. data
-    end
+    if covers[url] == slot then slot.data = jpeg(r, 160 * 1024) end
   end)
 end
 
@@ -150,6 +162,42 @@ local function warm_covers()
   end
   warm_cover(now)
   warm_cover(upcoming)
+end
+
+-- The panel blocks cross-origin HTTP images. Its initial library request
+-- primes the cache before it asks for the collection shown in the player.
+local function load_thumbnails()
+  local cache = thumbnails
+  while thumb_requests < 3 and cache.jobs[cache.index] and cache.bytes + jpeg_limit <= thumb_limit do
+    local url = cache.jobs[cache.index]
+    local slot = cache.slots[url]
+    cache.index = cache.index + 1
+    slot.loading = true
+    thumb_requests = thumb_requests + 1
+    local ok = pcall(jarvis.fetch_async, url, {
+      method="GET", timeout_ms=1500, response_encoding="base64"
+    }, function(r)
+      thumb_requests = thumb_requests - 1
+      if thumbnails.slots[url] == slot then
+        slot.loading = false
+        local data = jpeg(r, jpeg_limit)
+        if data and thumbnails.bytes + #data <= thumb_limit then
+          slot.data = data
+          thumbnails.bytes = thumbnails.bytes + #data
+        else
+          slot.retry = jarvis.now() + 60000
+        end
+      end
+      load_thumbnails()
+    end)
+    if not ok then
+      thumb_requests = thumb_requests - 1
+      slot.loading = false
+      -- A full host callback queue can recover on the next library request.
+      cache.jobs = {}
+      break
+    end
+  end
 end
 
 -- Only public track metadata goes to the panel, voice engine and queue.
@@ -196,8 +244,36 @@ local function groups(kind, search)
   end
   return list(path, params, search and 30 or 300, function(v)
     if kind == "playlist" and v.MediaType == "Video" then return end
-    return {ID=kind .. ":" .. id(v.Id), kind=kind, Title=str(v.Name), Author=str(v.AlbumArtist), Thumb=artwork(v)}
+    return {ID=kind .. ":" .. id(v.Id), kind=kind, Title=str(v.Name), Author=str(v.AlbumArtist), Thumb=artwork(v, true)}
   end)
+end
+
+local function library(refresh)
+  local result = {playlists=array(groups("playlist")), albums=array(groups("album")),
+                  artists=array(groups("artist")), liked=true}
+  if not jarvis.fetch_async or not base:match("^http://") then return result end
+  local cache = new_thumbnails()
+  local now = jarvis.now()
+  for _, items in ipairs({result.albums, result.playlists, result.artists}) do
+    for _, item in ipairs(items) do
+      local url = item.Thumb
+      if url then
+        local slot = cache.slots[url] or thumbnails.slots[url] or {}
+        if not cache.slots[url] then
+          cache.slots[url] = slot
+          if slot.data then
+            cache.bytes = cache.bytes + #slot.data
+          elseif not slot.loading and (refresh or now >= (slot.retry or 0)) then
+            cache.jobs[#cache.jobs+1] = url
+          end
+        end
+        item.Thumb = slot.data
+      end
+    end
+  end
+  thumbnails = cache
+  load_thumbnails()
+  return result
 end
 
 local function group_tracks(key, limit)
@@ -546,10 +622,7 @@ end
 local function run(op, a)
   if op == "state" or op == "status" then return state() end
   if op == "snapshot" then return snapshot() end
-  if op == "library" then
-    return {playlists=array(groups("playlist")), albums=array(groups("album")),
-            artists=array(groups("artist")), liked=true}
-  end
+  if op == "library" then return library(a.refresh) end
   if op == "playlist_items" or op == "playlist_tracks" then
     local items, total = group_tracks(str(a.id))
     return {items=array(items), tracks=array(items), total=total}

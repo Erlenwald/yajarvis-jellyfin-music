@@ -233,11 +233,21 @@ local album={Id=guid(20), Name="Album", ImageTags={Primary="album1"}}
 local own, inherited, bare=item(1),item(2),item(3)
 own.AlbumId, own.AlbumPrimaryImageTag, own.ImageTags=album.Id,"album1",{Primary="track1"}
 inherited.AlbumId, inherited.AlbumPrimaryImageTag, inherited.ImageTags=album.Id,"album1",{}
-local images, sync_images={},0
+local images, thumbs, sync_images={},{},0
+local albums={album}
+for i=2,9 do albums[i]={Id=guid(19+i),Name="Album "..i, ImageTags={Primary="album"..i}} end
+local artist={Id=guid(35),Name="Artist",PrimaryImageTag="artist"}
+local playlist={Id=guid(36),Name="Playlist",ImageTags={Primary="playlist"}}
 jarvis.fetch_async=function(url,opts,done)
   assert(url:find("/Images/Primary",1,true) and not url:find("api_key",1,true))
   assert(opts.response_encoding=="base64" and opts.timeout_ms==1500)
-  images[#images+1]={url=url,done=done}
+  safe(url)
+  if url:find("maxWidth=64&maxHeight=64",1,true) then
+    thumbs[#thumbs+1]={url=url,done=done}
+  else
+    assert(url:find("maxWidth=320&maxHeight=320",1,true))
+    images[#images+1]={url=url,done=done}
+  end
 end
 jarvis.fetch=function(url,opts)
   if url:find("/Images/Primary",1,true) then
@@ -246,15 +256,23 @@ jarvis.fetch=function(url,opts)
   end
   assert(url:find("enableImages=true",1,true) and url:find("enableImageTypes=Primary",1,true))
   local rows={}
-  if url:find("includeItemTypes=MusicAlbum",1,true) then rows={album}
+  if url:find("includeItemTypes=MusicAlbum",1,true) then rows=albums
+  elseif url:find("includeItemTypes=Playlist",1,true) then rows={playlist}
+  elseif url:find("/Artists",1,true) then rows={artist}
   elseif url:find("includeItemTypes=Audio",1,true) then rows={own,inherited,bare} end
   return {ok=true,body={Items=rows,TotalRecordCount=#rows}}
 end
-local thumb=music("library").albums[1].Thumb
-assert(thumb:find("/base/Items/"..album.Id.."/Images/Primary",1,true))
+-- YaJarvis preloads the sidebar, then asks for the library on tab open.
+-- Its CSP forbids direct HTTP images from another origin.
+local catalog=music("library")
+assert(#catalog.albums==9 and not catalog.albums[1].Thumb and #thumbs==3)
+assert(thumbs[1].url:find("/base/Items/"..album.Id.."/Images/Primary",1,true))
+music("library")
+assert(#thumbs==3 and #images==0)
 local found=music("search",{query="track"}).items
 assert(found[1].Art:find("/Items/"..own.Id.."/Images/Primary",1,true))
-assert(found[2].Art==thumb and not found[3].Art and #images==0)
+local thumb=found[2].Art
+assert(thumb:find("/base/Items/"..album.Id.."/Images/Primary",1,true) and not found[3].Art and #images==0)
 music("play_liked")
 audio.pos=37
 local snap=music("snapshot")
@@ -267,6 +285,16 @@ music("next")
 snap=music("snapshot")
 assert(snap.track.Title=="Track 2" and snap.pos==0 and snap.cover==thumb)
 local jpeg="data:image/jpeg;base64,/9j/"
+for i=1,11 do
+  assert(#thumbs==math.min(i+2,11))
+  thumbs[i].done({ok=true,body_base64="/9j/"..string.format("%04d",i)})
+end
+catalog=music("library")
+for i=1,9 do
+  assert(catalog.albums[i].Thumb==jpeg..string.format("%04d",i))
+end
+assert(catalog.playlists[1].Thumb==jpeg.."0010" and catalog.artists[1].Thumb==jpeg.."0011")
+assert(#thumbs==11 and sync_images==0)
 images[2].done({ok=true,body_base64="/9j/BBBB"})
 assert(music("snapshot").cover==jpeg.."BBBB" and #images==2)
 audio.pos=21
@@ -292,11 +320,44 @@ assert(music("snapshot").track.Art==found[1].Art and #images==5)
 music("stop")
 images[5].done({ok=true,body_base64="/9j/LATE"})
 assert(not music("snapshot").cover)
+-- Stopping playback keeps the library. A new image tag invalidates only its entry.
+assert(music("library").albums[1].Thumb==jpeg.."0001")
+album.ImageTags.Primary="changed"
+albums[2].ImageTags={}
+catalog=music("library")
+assert(not catalog.albums[1].Thumb and not catalog.albums[2].Thumb and #thumbs==12)
+assert(thumbs[12].url:find("tag=changed",1,true))
+thumbs[12].done({ok=false,status=404})
+assert(not music("library").albums[1].Thumb and #thumbs==12)
+music("library",{refresh=true})
+thumbs[13].done({ok=true,body_base64="/9j/"..string.rep("A",13000)})
+assert(not music("library").albums[1].Thumb and #thumbs==13)
+music("library",{refresh=true})
+thumbs[14].done({ok=true,body_base64="/9j/GOOD"})
+assert(music("library").albums[1].Thumb==jpeg.."GOOD")
+-- Discard an old callback even if the same user and image URL return.
+album.ImageTags.Primary="another"
+music("library")
+local media_fetch, async_fetch=jarvis.fetch, jarvis.fetch_async
+jarvis.fetch=fetch
+panel("logout")
+panel("pair")
+panel("check")
+jarvis.fetch=media_fetch
+jarvis.fetch_async=function() error("too many requests") end
+assert(not music("library").albums[1].Thumb and #thumbs==15)
+jarvis.fetch_async=async_fetch
+assert(not music("library").albums[1].Thumb)
+assert(#thumbs==17)
+thumbs[15].done({ok=true,body_base64="/9j/LATE"})
+assert(not music("library").albums[1].Thumb and not music("library").albums[3].Thumb)
+assert(#thumbs==18)
 jarvis.fetch_async=function() error("too many requests") end
 music("play_liked")
 assert(music("snapshot").cover==found[1].Art)
 music("stop")
 jarvis.fetch_async=nil
+assert(music("library").albums[1].Thumb:find("http://example.test/base/Items/"..album.Id,1,true))
 music("play_liked")
 music("next")
 assert(music("snapshot").track.Art==thumb and sync_images==0)
@@ -313,4 +374,13 @@ panel("pair")
 panel("check")
 panel("logout")
 assert(not storage.login)
+
+-- HTTPS image URLs already satisfy the panel's policy.
+jarvis.settings.server="https://example.test/base"
+storage.login={server=jarvis.settings.server,token="mocktoken",user=guid(20)}
+jarvis.fetch, jarvis.fetch_async=media_fetch,async_fetch
+plugin=dofile("main.lua")
+plugin.init()
+assert(music("library").albums[1].Thumb:find("https://example.test/base/Items/"..album.Id,1,true))
+assert(#thumbs==18 and sync_images==0)
 print("Music contract tests OK")
