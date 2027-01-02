@@ -44,15 +44,187 @@ local function query(params)
   return "?" .. table.concat(parts, "&")
 end
 
-local function reset(message)
-  jarvis.audio.stop()
+local function authorization(login)
+  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.2.0"'
+  if login then auth = auth .. ', Token="' .. login.token .. '"' end
+  return auth
+end
+
+-- One outstanding POST per login. Each listen holds at most one unsent
+-- position, even when the server is slower than the player controls.
+local reports, listen, reported = {}, nil, false
+local saved_playback, dirty, retry_write, next_save
+
+local function deliver(outbox)
+  local entry = outbox[1]
+  if outbox.busy or not entry then return end
+  local path, body
+  if entry.start then
+    path, body, entry.start = "", entry.start, nil
+  elseif entry.stop then
+    path, body = "/Stopped", entry.stop
+    table.remove(outbox, 1)
+  elseif entry.progress then
+    path, body, entry.progress = "/Progress", entry.progress, nil
+  else
+    return
+  end
+  -- A timeout can mean the server already counted the start. Never replay it.
+  -- A late result can only release its own slot, never change the player.
+  outbox.busy = body
+  local function done()
+    if outbox.busy ~= body then return end
+    outbox.busy = nil
+    deliver(outbox)
+  end
+  local ok = pcall(function()
+    jarvis.fetch_async(entry.login.server .. "/Sessions/Playing" .. path, {
+      method="POST", timeout_ms=4500, body=jarvis.json.encode(body),
+      headers={Authorization=authorization(entry.login), ["Content-Type"]="application/json"}
+    }, done)
+  end)
+  if not ok then
+    done()
+  elseif path=="" and entry==listen then
+    -- Preserve the fact that a start was submitted, even if the player
+    -- restarts before the first periodic position checkpoint.
+    reported, dirty = true, true
+  end
+end
+
+local function report_position(event)
+  if not listen or (event == "progress" and not listen.due) then return end
+  local body = {ItemId=current.ID, MediaSourceId=current.ID, PlaySessionId=listen.stream,
+                PositionTicks=math.floor(position * 10000000)}
+  if event == "stop" or event == "error" then
+    -- A stop supersedes any position still waiting for delivery.
+    body.Failed = event == "error"
+    if listen.due then listen.stop, listen.progress = body, nil end
+    listen = nil
+  else
+    body.IsPaused, body.CanSeek, body.PlayMethod = paused, true, "Transcode"
+    if event == "start" then
+      -- Drop an unsent skip on overflow. Preserve the in-flight listen and
+      -- always keep the track the listener finally settles on.
+      if #reports >= 8 then table.remove(reports, 2) end
+      if reported then listen.progress = body else listen.start = body end
+      reports[#reports+1] = listen
+    else
+      listen.progress = body
+    end
+    listen.due = jarvis.now() + 15000
+  end
+  deliver(reports)
+end
+
+local function disable_reports()
+  -- Discard starts that have not left the device. Only an already reported
+  -- listen may still need a final stop, with its original server and account.
+  for i=#reports,1,-1 do
+    if reports[i].start then table.remove(reports, i) end
+  end
+  report_position("stop")
+end
+
+-- The host rewrites the entire encrypted store on every set. Keep a single
+-- compact record and commit only after a transport/queue operation is complete.
+local function write_playback()
+  local ok = pcall(jarvis.store.set, "playback", saved_playback)
+  retry_write = not ok
+  if not ok then jarvis.status("Не удалось сохранить очередь Jellyfin на колонке.") end
+  return ok
+end
+
+local function same_playback(a,b)
+  if not a or a.state~=b.state or a.mode~=b.mode or a.index~=b.index or a.ms~=b.ms
+    or a.reported~=b.reported or #a.recent~=#b.recent then return false end
+  for i,t in ipairs(a.recent) do
+    if b.recent[i].ID~=t.ID or b.recent[i].Updated~=t.Updated then return false end
+  end
+  if not a.order then return not b.order end
+  if not b.order or #a.order~=#b.order then return false end
+  for i,key in ipairs(a.order) do if b.order[i]~=key then return false end end
+  return true
+end
+
+local function history_text(s)
+  -- Bound even pathological tags without splitting UTF-8 characters.
+  if #s <= 256 then return s end
+  local cut = 257
+  while cut>1 and s:byte(cut)>=128 and s:byte(cut)<192 do cut=cut-1 end
+  return s:sub(1,cut-1)
+end
+
+local function checkpoint(state)
+  dirty, next_save = false, jarvis.now()+30000
+  if not session or not history[1] then return end
+  local data = {version=1, server=base, user=session.user, recent={},
+                state=state or (paused and "paused" or "playing")}
+  for i,t in ipairs(history) do
+    data.recent[i] = {ID=t.ID, Updated=t.Updated, Duration=t.Duration,
+                      Title=history_text(t.Title), Author=history_text(t.Author)}
+  end
+  if data.state ~= "finished" then
+    data.order, data.index, data.mode = {}, #previous+1, mode
+    for i,t in ipairs(previous) do data.order[i] = t.ID end
+    data.order[data.index] = current.ID
+    for i,t in ipairs(queue) do data.order[data.index+i] = t.ID end
+    data.ms = math.floor(position*1000)
+    data.reported = reported
+  end
+  if same_playback(saved_playback,data) and not retry_write then return end
+  saved_playback = data
+  write_playback()
+end
+
+local function load_playback(data)
+  assert(session and type(data)=="table" and data.version==1
+         and data.server==base and data.user==session.user)
+  assert(type(data.recent)=="table" and #data.recent>=1 and #data.recent<=30)
+  local recent = {}
+  for i,t in ipairs(data.recent) do
+    assert(type(t)=="table" and type(t.Title)=="string" and type(t.Author)=="string"
+           and #t.Title<=256 and #t.Author<=256 and type(t.Duration)=="number"
+           and t.Duration>=0 and type(t.Updated)=="number" and t.Updated>=0)
+    recent[i] = {ID=id(t.ID), Updated=t.Updated, Duration=t.Duration, Title=t.Title, Author=t.Author}
+  end
+  if data.state == "finished" then
+    assert(data.order==nil)
+  else
+    assert(data.state=="paused" or data.state=="playing" or data.state=="stopped")
+    assert(data.mode=="off" or data.mode=="one" or data.mode=="all")
+    assert(type(data.order)=="table" and #data.order>=1 and #data.order<=max_tracks)
+    assert(math.type(data.index)=="integer" and data.index>=1 and data.index<=#data.order)
+    assert(math.type(data.ms)=="integer" and data.ms>=0 and type(data.reported)=="boolean")
+    for i=1,#data.order do id(data.order[i]) end
+    assert(data.order[data.index]==recent[1].ID)
+  end
+  history, saved_playback = recent, data
+end
+
+local function discard_playback()
+  saved_playback, dirty, retry_write, next_save = nil, false, false, nil
+  pcall(jarvis.store.set, "playback", nil)
+end
+
+local function reset(message, detached)
+  report_position(message and "error" or "stop")
+  if not detached then jarvis.audio.stop() end
   covers = {}
   current, generation, paused, offset, position = nil, nil, false, 0, 0
   queue, previous, failure = {}, {}, message or ""
 end
 
-local function clear_session()
+local function clear_session(revoked)
+  if revoked then
+    -- Logout or HTTP 401 already invalidated this login. Cancel queued work.
+    reports.busy, listen = nil, nil
+  else
+    disable_reports()
+  end
+  reports = {}
   reset()
+  discard_playback()
   thumbnails = new_thumbnails()
   artist_index, refresh_at = nil, 0
   session, pending, history, liked, mode = nil, nil, {}, {}, "off"
@@ -60,25 +232,23 @@ local function clear_session()
   jarvis.status("Получите код для входа в Jellyfin")
 end
 
-local function request(path, params, method, body, anonymous)
+local function request(path, params, method, body, anonymous, timeout)
   if not base then error("Сначала укажите адрес сервера Jellyfin в настройках.", 0) end
-  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.1.9"'
   if not anonymous then
     if not session then error("Подключите Jellyfin по коду в настройках плагина.", 0) end
-    auth = auth .. ', Token="' .. session.token .. '"'
     if params then params.userId = session.user end
   end
-  local headers = { Authorization = auth }
+  local headers = { Authorization = authorization(not anonymous and session) }
   if body then headers["Content-Type"] = "application/json" end
   local url = base .. path .. (params and query(params) or "")
   local ok, r = pcall(jarvis.fetch, url, {
-    method = method or "GET", headers = headers, timeout_ms = 4500,
+    method = method or "GET", headers = headers, timeout_ms = timeout or 4500,
     body = body and jarvis.json.encode(body) or nil
   })
   if not ok then error("Нет ответа Jellyfin. Проверьте адрес и сеть колонки.", 0) end
   if not r.ok then
     if r.status == 401 and not anonymous then
-      clear_session()
+      clear_session(true)
       error("Сеанс Jellyfin истёк. Подключите колонку заново.", 0)
     end
     if r.status == 403 then error("Jellyfin запретил операцию. Проверьте права пользователя.", 0) end
@@ -92,7 +262,7 @@ end
 local function panel(req)
   if req.action == "logout" then
     local ok = not session or pcall(request, "/Sessions/Logout", nil, "POST")
-    clear_session()
+    clear_session(ok)
     return {message = ok and "Колонка отключена." or "Вход удалён с колонки. Завершите сеанс также на сервере."}
   end
   if req.action == "pair" then
@@ -573,18 +743,30 @@ local function select_tracks(op, a)
 end
 
 -- Seek on the server. Transcoded streams do not reliably support byte ranges.
-local function start(t, at)
+local function start(t, at, continuing)
   if not session then error("Сначала подключите Jellyfin.", 0) end
   -- Reusing a transcode after pause can replay the old stream from zero.
+  local stream = string.format("%016x%08x%08x", jarvis.now(), jarvis.random(1,2147483647), jarvis.random(1,2147483647))
   local url = base .. "/Audio/" .. id(t.ID) .. "/stream.mp3" .. query({
-    playSessionId=string.format("%016x%08x%08x", jarvis.now(), jarvis.random(1,2147483647), jarvis.random(1,2147483647)),
+    playSessionId=stream,
     api_key=session.token, deviceId=device, audioCodec="mp3", audioBitRate=192000,
     audioChannels=2, allowAudioStreamCopy=false, startTimeTicks=math.floor(at*10000000)
   })
   local ok, r = pcall(jarvis.audio.play, url, {duration=math.max(0, t.Duration-at)})
   if not ok or not r.ok then error("Не удалось открыть аудиопоток Jellyfin.", 0) end
+  if not continuing then report_position("stop") end
   current, generation, paused, offset, position, failure = t, r.generation, false, at, at, ""
-  if at == 0 then
+  dirty = true
+  if continuing then
+    if listen then
+      listen.stream = stream
+      report_position("progress")
+    end
+  else
+    reported = false
+    if jarvis.settings.report_playback == true and jarvis.fetch_async then
+      listen = {login=session, stream=stream}
+    end
     for i, old in ipairs(history) do
       if old.ID == t.ID then table.remove(history, i) break end
     end
@@ -595,25 +777,77 @@ local function start(t, at)
   return t
 end
 
+-- Ask only on an explicit resume. Jellyfin can reorder/deduplicate an IDs
+-- query, so reconstruct the original order (including duplicates) locally.
+local function restore()
+  local data = saved_playback
+  if not data or not data.order then error("Нет сохранённой очереди Jellyfin.",0) end
+  local by_id, deadline = {}, jarvis.now()+8000
+  for first=1,#data.order,100 do
+    local remaining = deadline-jarvis.now()
+    if remaining<1000 then error("Jellyfin не успел загрузить очередь. Попробуйте продолжить ещё раз.",0) end
+    local keys = table.concat(data.order,",",first,math.min(first+99,#data.order))
+    local result = request("/Items", {ids=keys, includeItemTypes="Audio", recursive=true,
+      enableImages=true, enableImageTypes="Primary", imageTypeLimit=1, limit=100},
+      "GET",nil,false,math.min(4500,remaining))
+    if type(result.Items)~="table" or (tonumber(result.TotalRecordCount) or 0)>#result.Items then
+      error("Jellyfin не вернул очередь целиком. Попробуйте продолжить ещё раз.",0)
+    end
+    for _,v in ipairs(result.Items) do
+      if v.Type=="Audio" then by_id[id(v.Id)] = track(v) end
+    end
+  end
+  local before, after, selected, at = {}, {}, nil, 0
+  for i,key in ipairs(data.order) do
+    local t = by_id[key]
+    if t then
+      if i<data.index then before[#before+1] = t
+      elseif not selected then
+        selected = t
+        if i==data.index then at = data.ms/1000 end
+      else after[#after+1] = t end
+    end
+  end
+  if not selected then
+    error("В сохранённой очереди Jellyfin не осталось доступных треков.",0)
+  end
+  if selected.Duration>0 then at = math.min(at,math.max(0,selected.Duration-1)) end
+  start(selected,at)
+  previous, queue, mode = before, after, data.mode
+  reported = data.reported and selected.ID==data.order[data.index]
+  return selected
+end
+
 local function advance(ended)
   if ended and mode == "one" then return start(current, 0) end
   if #queue == 0 and mode == "all" then
     if #previous == 0 then return start(current, 0) end
+    local old = current
+    start(previous[1],0)
     queue, previous = previous, {}
-    queue[#queue+1] = current
+    table.remove(queue,1)
+    queue[#queue+1] = old
+    return current
   elseif #queue == 0 then
+    checkpoint("finished")
     reset()
     return "Остановлено."
-  else
-    previous[#previous+1] = current
   end
-  return start(table.remove(queue, 1), 0)
+  local old = current
+  start(queue[1],0)
+  previous[#previous+1] = old
+  return table.remove(queue,1)
 end
 
 local function poll()
   if not current or paused then return end
   local s = jarvis.audio.state()
-  if s.generation ~= generation then return end
+  if s.generation ~= generation then
+    -- Another source owns the stream. Never stop its audio.
+    checkpoint("stopped")
+    reset(nil, true)
+    return
+  end
   -- The core merges earlier history (possibly with old HTTP links) by Updated.
   -- Timestamp the first actual progress, not just the request to start a stream.
   if position == 0 and (s.pos or 0) > 0 and current == history[1] and inline_art() then
@@ -621,10 +855,28 @@ local function poll()
   end
   position = offset + (s.pos or 0)
   if str(s.error) ~= "" then
+    checkpoint("stopped")
     reset("Ошибка потока Jellyfin. Проверьте подключение и разрешение на перекодирование.")
     jarvis.status(failure)
-  elseif s.ended then
-    if not pcall(advance, true) then reset("Не удалось продолжить очередь Jellyfin.") end
+  else
+    if listen and (s.pos or 0) > 0 and not s.buffering then
+      if not listen.due then report_position("start")
+      elseif not s.ended and jarvis.now() >= listen.due then report_position("progress") end
+    end
+    if s.ended and not pcall(advance, true) then
+      checkpoint("stopped")
+      reset("Не удалось продолжить очередь Jellyfin.")
+    end
+  end
+end
+
+local function flush_playback()
+  local due = next_save and jarvis.now()>=next_save
+  if current and (dirty or (due and not paused)) then
+    checkpoint()
+  elseif due and retry_write then
+    next_save = jarvis.now()+30000
+    write_playback()
   end
 end
 
@@ -707,6 +959,7 @@ local function play(op, a)
     if not current then error("Сначала включите музыку из Jellyfin.", 0) end
     if #queue + #previous + #items - index + 2 > max_tracks then error("Очередь заполнена.", 0) end
     for i=index,#items do queue[#queue+1] = items[i] end
+    dirty = true
   else
     start(first, 0)
     previous, queue = {}, {}
@@ -727,6 +980,7 @@ local function queue_edit(op, a)
   local index = check(a.index, a.expected)
   if op == "queue_move" then
     local to = check(a.to, a.target)
+    if to==index then return true end
     table.insert(queue, to, table.remove(queue,index))
   elseif op == "queue_play" then
     local t = queue[index]
@@ -737,6 +991,7 @@ local function queue_edit(op, a)
   else
     table.remove(queue,index)
   end
+  dirty = true
   return true
 end
 
@@ -752,7 +1007,11 @@ local function run(op, a)
   end
   if op == "play" or op == "play_id" or op == "play_album" or op == "play_liked"
     or op == "play_playlist" or op == "enqueue" then return play(op,a) end
-  if op == "stop" then reset() return state() end
+  if op == "stop" then
+    if current then checkpoint("stopped") end
+    reset()
+    return state()
+  end
   if op == "like" then
     local key = id(str(a.id) ~= "" and a.id or current and current.ID)
     local enable = a.liked ~= false
@@ -760,19 +1019,30 @@ local function run(op, a)
     liked[key] = enable or nil
     return enable
   end
-  if op == "resume_saved" and history[1] then return start(history[1],0) end
+  if op == "resume_saved" or op == "resume" then
+    if not current then return restore() end
+    if paused then return start(current, position, true) end
+    return current
+  end
   if not current then error("Сейчас в Jellyfin ничего не играет.", 0) end
   if op == "pause" then
-    if not paused then jarvis.audio.stop() paused = true end
+    if not paused then
+      jarvis.audio.stop()
+      paused = true
+      dirty = true
+      report_position("progress")
+    end
     return state()
-  elseif op == "resume" then
-    if paused then return start(current, position) end
-    return current
   elseif op == "seek" then
     local at = math.max(0, (a.abs == true and 0 or position) + (tonumber(a.delta) or 0))
     if current.Duration > 0 then at = math.min(at, math.max(0,current.Duration-1)) end
-    if paused then position = at return current end
-    return start(current, at)
+    if paused then
+      position = at
+      dirty = true
+      report_position("progress")
+      return current
+    end
+    return start(current, at, true)
   elseif op == "next" then return advance(false)
   elseif op == "prev" then
     if #previous == 0 then return start(current,0) end
@@ -781,9 +1051,12 @@ local function run(op, a)
     table.insert(queue, 1, old)
     return table.remove(previous)
   elseif op == "repeat" then
-    mode = (a.mode == "all" and "all") or ((a.mode=="one" or a.on==true) and "one") or "off"
+    local new_mode = (a.mode == "all" and "all") or ((a.mode=="one" or a.on==true) and "one") or "off"
+    if mode~=new_mode then mode, dirty = new_mode, true end
     return mode == "one"
-  elseif op == "queue_clear" then queue = {} return true
+  elseif op == "queue_clear" then
+    if #queue>0 then queue, dirty = {}, true end
+    return true
   elseif op == "queue_move" or op == "queue_play" or op == "queue_remove" or op == "unqueue" then
     return queue_edit(op,a)
   end
@@ -791,6 +1064,7 @@ local function run(op, a)
 end
 
 local function configure()
+  if jarvis.settings.report_playback ~= true then disable_reports() end
   local saved = jarvis.store.get("login")
   -- Older packages could supply the server solely through a manifest default.
   local configured = jarvis.settings.server
@@ -808,6 +1082,8 @@ local function configure()
   base, mode, history, liked = url, "off", {}, {}
   reset()
   if type(saved)=="table" and saved.server == base then session = saved end
+  local ok, data = pcall(jarvis.store.get, "playback")
+  if ok and data~=nil and not pcall(load_playback,data) then discard_playback() end
   jarvis.status(session and "Jellyfin подключён" or "Получите код для входа в Jellyfin")
 end
 
@@ -820,6 +1096,13 @@ local function command(text)
 end
 
 local function panel_action(req)
+  if req.action == "forget-queue" then
+    if current then reset() end
+    mode = "off"
+    checkpoint("finished")
+    if retry_write then return {message="Не удалось удалить сохранённую очередь. Попробуйте ещё раз."} end
+    return {message="Очередь и позиция Jellyfin удалены. История сохранена."}
+  end
   if req.action ~= "test-phrase" then return panel(req) end
   if req.step ~= "phrase" then
     return {message="Проверка быстрой команды без запуска плеера.",
@@ -845,6 +1128,7 @@ return {
     configure()
     jarvis.timers.every(500,function()
       poll()
+      flush_playback()
       warm_covers()
       if session and jarvis.settings.artist_commands ~= false and jarvis.now() >= refresh_at then
         pcall(refresh_artists)
@@ -858,6 +1142,7 @@ return {
   music=function(req)
     poll()
     local ok, result = pcall(run, req.op, type(req.args)=="table" and req.args or {})
+    flush_playback()
     warm_covers()
     if not ok then return {state=state(), error=tostring(result)} end
     return {state=state(), value=result}

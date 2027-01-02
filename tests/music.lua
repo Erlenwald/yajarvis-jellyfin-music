@@ -522,3 +522,5 @@ snap=music("snapshot")
 assert(snap.queue==64 and #snap.history==30 and #thumbs==22 and sync_images==0)
 for i,t in ipairs(snap.history) do assert(t.ID==panel_rows[32-i].Id and t.Art==jpeg.."HIST") end
 print("Music contract tests OK")
+dofile("tests/playback.lua")
+dofile("tests/queue.lua")

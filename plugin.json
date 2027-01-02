@@ -1,7 +1,7 @@
 {
   "id": "jellyfin-music",
   "name": "Jellyfin",
-  "version": "0.1.9",
+  "version": "0.2.0",
   "description": "Музыка из Jellyfin на самой колонке. Поиск, альбомы, исполнители, плейлисты и избранное.",
   "kind": "lua",
   "main": "main.lua",
@@ -33,6 +33,13 @@
       "hint": "Введите http://IP:8096 или HTTPS-адрес с локальным IPv4. Поддерживается базовый путь."
     },
     {
+      "key": "report_playback",
+      "type": "bool",
+      "label": "Передавать историю в Jellyfin",
+      "default": false,
+      "hint": "Со следующего трека передавать серверу начало, позицию, паузу и остановку для статистики. Требуется YaJarvis 0.11.9 или новее."
+    },
+    {
       "key": "artist_commands",
       "type": "bool",
       "label": "Включать исполнителей по имени",
@@ -52,6 +59,10 @@
     {
       "id": "test-phrase",
       "label": "Проверить фразу без звука"
+    },
+    {
+      "id": "forget-queue",
+      "label": "Забыть очередь"
     },
     {
       "id": "logout",
