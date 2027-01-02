@@ -54,12 +54,27 @@ local function call(op,args,fail)
   if fail then assert(reply.error,op) else assert(not reply.error,reply.error) end
   return reply.value, reply.state
 end
-local function boot()
+local function boot(expected)
   local old, n=generation, reads
   plugin=dofile("main.lua")
   plugin.init()
   tick()
-  assert(not call("state").active and generation==old and reads==n)
+  local view,remote=call("snapshot")
+  for _,s in ipairs({view,remote,(call("state"))}) do
+    assert(not s.playing)
+    if expected then
+      assert(s.active and s.paused, "YaJarvis refuses resume on an inactive player")
+      assert(s.cur.ID==expected.order[expected.index] and s.pos==expected.ms/1000)
+      assert(s.dur==180 and s.cur.Title==expected.recent[1].Title)
+    else
+      assert(not s.active and not s.paused)
+    end
+  end
+  if expected then
+    assert(view.track.ID==remote.cur.ID and view.repeat_mode==expected.mode)
+    assert(view.queue==#expected.order-expected.index and not view.can_reorder)
+  end
+  assert(generation==old and reads==n)
 end
 local function move(seconds,ms)
   now, audio.pos = now+ms, seconds
@@ -69,7 +84,7 @@ end
 -- No fetch_async, both values of the reporting preference.
 for _,enabled in ipairs({false,true}) do
   jarvis.settings.report_playback=enabled
-  boot()
+  boot(store.playback)
   call("play_liked",{index=1})
   call("repeat",{mode="all"})
   call("queue_move",{index=1,to=0})
@@ -82,7 +97,7 @@ for _,enabled in ipairs({false,true}) do
   move(30,30000)
   assert(writes==n+1)
   move(59,29000)
-  boot()
+  boot(store.playback)
   call("resume")
   assert(call("state").pos==30)
   move(40,40000)
@@ -95,11 +110,11 @@ for _,enabled in ipairs({false,true}) do
   now=now+60000
   tick()
   assert(writes==n)
-  boot()
+  boot(store.playback)
   assert(call("snapshot").history[1].ID==guid(2))
   offline=true
   call("resume_saved",nil,true)
-  assert(not call("state").active and writes==n and store.playback.ms==70000)
+  assert(call("state").paused and writes==n and store.playback.ms==70000)
   offline=false
   call("resume_saved")
   local s=call("snapshot")
@@ -111,7 +126,7 @@ for _,enabled in ipairs({false,true}) do
   move(12.25,12250)
   call("stop")
   assert(store.playback.ms==12250 and store.playback.state=="stopped")
-  boot()
+  boot(store.playback)
   call("resume")
   assert(call("state").pos==12.25)
 end
@@ -120,7 +135,7 @@ end
 -- item must never transfer its old position to its successor.
 call("enqueue",{id="liked",index=3})
 call("pause")
-boot()
+boot(store.playback)
 missing[guid(2)]=true
 call("resume_saved")
 local s=call("snapshot")
@@ -131,7 +146,7 @@ call("queue_clear")
 call("repeat",{mode="off"})
 assert(#store.playback.order==2)
 call("pause")
-boot()
+boot(store.playback)
 missing[guid(4)]=true
 call("resume_saved",nil,true)
 assert(store.playback.state=="paused")
@@ -143,6 +158,40 @@ assert(not store.playback.order and store.playback.state=="finished")
 boot()
 call("resume_saved",nil,true)
 assert(#call("snapshot").history>0)
+call("play",{query="сохраненную очередь"},true)
+
+-- Cold start without a panel snapshot: explicit play_music and the panel's
+-- default play request must use the queue rather than create a random one.
+for _,args in ipairs({{query="включи сохранённую очередь в jellyfin"},
+                     {query="сохраненную очередь"},{query="продолжим"},
+                     {query="музыка",autoplay=true}}) do
+  call("play_liked",{index=1})
+  move(70,70000)
+  call("pause")
+  local n=generation
+  plugin=dofile("main.lua")
+  plugin.init()
+  assert(not plugin.command("продолжим") and not plugin.command("включи свет"))
+  assert(not plugin.command("включи сохранённую очередь") and n==generation)
+  local _,s=call("play",args)
+  assert(s.playing and s.cur.ID==guid(2) and s.pos==70 and generation==n+1)
+  assert(call("snapshot").next[1].ID==guid(3))
+end
+call("stop")
+assert(not call("state").active)
+boot(store.playback)
+local n=generation
+local listing=plugin.music{op="playlist_items",args={id="liked"}}
+assert(not listing.error and not listing.state and #listing.value.tracks==4)
+assert(call("pause").paused and generation==n and store.playback.ms==70000)
+call("play_liked",{index=2})
+assert(call("state").cur.ID==guid(3) and call("state").pos==0 and generation==n+1)
+move(70,70000)
+call("stop")
+assert(not call("state").active and store.playback.ms==70000)
+boot(store.playback)
+plugin.panel_action{action="forget-queue"}
+assert(not call("state").active and not store.playback.order)
 
 -- The mock uses only plain JSON-safe strings. Measure the complete compact
 -- store including the login, device and deliberately long UTF-8 titles.
@@ -171,7 +220,7 @@ local packed=json(original)
 for _,key in ipairs({store.login.token,"/Audio/","/Images/","api_key","data:image","Art\""}) do
   assert(not packed:find(key,1,true))
 end
-boot()
+boot(store.playback)
 local old=reads
 call("resume_saved")
 assert(reads==old+10 and call("snapshot").queue==969)
@@ -209,7 +258,7 @@ boot()
 assert(not store.playback and #call("snapshot").history==0)
 call("resume",nil,true)
 store.login.user, store.playback = account, original
-boot()
+boot(store.playback)
 plugin.panel_action{action="logout"}
 assert(not store.login and not store.playback and not call("state").active)
 print("Queue persistence tests OK")

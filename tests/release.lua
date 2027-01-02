@@ -77,6 +77,16 @@ legacy.panel_action{action="pair"}
 legacy.panel_action{action="check"}
 local device, account = login.device,login.login
 assert(account and device and not pairing)
+if old=="0.2.0" then
+  assert(legacy.music{op="play_liked"}.state.playing)
+  assert(legacy.music{op="next"}.state.cur.ID==guid(2))
+  streams[jf].pos=70
+  assert(legacy.music{op="pause"}.state.paused)
+  assert(io.read()=="legacy snapshot")
+  local rebooted=load_plugin(old..".lua",host(jf,login,settings,jellyfin))
+  assert(not rebooted.music{op="snapshot"}.state.active and login.playback.ms==70000)
+  print("idle") io.flush()
+end
 version=candidate
 if old=="0.1.6" then settings.server=nil end -- server from a personal build
 local api=host(jf,login,settings,jellyfin)
@@ -88,7 +98,21 @@ local plugin=load_plugin("new.lua",api)
 plugins[jf]=plugin
 assert(login.device==device and login.login==account and not active)
 assert(plugin.panel_action{action="check"}.message:find("подключён"))
-assert(not plugin.music{op="state"}.state.active and not login.playback)
+if old=="0.2.0" then
+  assert(io.read()=="candidate snapshot")
+  local preview=plugin.music{op="snapshot"}
+  assert(preview.state.active and preview.state.paused and not active)
+  assert(preview.value.pos==70 and preview.value.track.ID==guid(2))
+  print("paused") io.flush()
+  assert(io.read()=="candidate resume")
+  assert(plugin.music{op="resume"}.state.playing and active==jf)
+  assert(streams[jf].url:find("startTimeTicks=700000000",1,true))
+  print("playing") io.flush()
+  plugin.panel_action{action="forget-queue"}
+  images={}
+else
+  assert(not plugin.music{op="state"}.state.active and not login.playback)
+end
 local accounts={{id="fake",token="fixture",uid=1,verified=true,has_plus=true}}
 plugins[ym]=load_plugin("yandex.lua",host(ym,{accounts=accounts},{},yandex))
 for line in io.lines() do
@@ -113,7 +137,7 @@ for line in io.lines() do
       assert(#images>=2 and result.state.cur.ID==guid(2))
       images[1]({ok=true,body_base64="/9j/LATE"})
       assert(not plugin.music{op="state"}.state.cover:find("LATE"))
-    elseif id==ym and login.playback then
+    elseif id==ym and login.playback and login.playback.order then
       assert(login.playback.state=="stopped" and login.playback.ms==70000)
       images[2]({ok=true,body_base64="/9j/LATE"})
       assert(plugin.command("включи свет")==nil and active==ym)

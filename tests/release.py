@@ -8,6 +8,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT.parent / "YaJarvis"
+VERSIONS = ("0.1.6", "0.1.9", "0.2.0")
 
 
 def source(repo, tag, name):
@@ -23,7 +24,7 @@ def main():
             assert manifest == json.loads((ROOT / "plugin.json").read_text())
             assert archive.read("main.lua") == (ROOT / "main.lua").read_bytes()
             (work / "new.lua").write_bytes(archive.read("main.lua"))
-        for version in ("0.1.6", "0.1.9"):
+        for version in VERSIONS:
             old = json.loads(source(ROOT, "v"+version, "plugin.json"))
             for key in ("id", "kind", "api", "min_core", "permissions", "provides", "network_allow"):
                 assert old[key] == manifest[key], key
@@ -39,11 +40,17 @@ def main():
         switch = rust[start:rust.index("let swipe =", start)]
         assert 'prev.runtime.request(' in switch and 'self.leave(&prev_id)' in switch
         code = (ROOT / "tests/player_switch.rs").read_text()
-        (work / "player.rs").write_text(code.replace("// ROUTING", decision + switch))
+        start = rust.index("if !self.state().active {", rust.index("pub async fn control("))
+        gate = rust[start:rust.index("let (op, args, answer) = command?", start)]
+        start = rust.index('if matches!(t.as_str(), "продолжи"')
+        end = rust.index('return simple("resume"',start)
+        resume = rust[start:rust.index("}",end)+1]
+        code = code.replace("// ROUTING", decision + switch).replace("// VOICE_RESUME", gate + resume)
+        (work / "player.rs").write_text(code)
         subprocess.run(["rustc", "--edition=2024", "player.rs"], cwd=work, check=True)
         yandex = source(CORE, "v0.11.9", "jarvis/core/src/plugins/testdata/yandex-music/main.lua")
         (work / "yandex.lua").write_text(yandex)
-        for version in ("0.1.6", "0.1.9"):
+        for version in VERSIONS:
             subprocess.run(["./player", os.environ.get("LUA", "lua"), ROOT / "tests/release.lua",
                             version, manifest["version"]], check=True, cwd=work, timeout=15)
 

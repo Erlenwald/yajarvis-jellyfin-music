@@ -45,7 +45,7 @@ local function query(params)
 end
 
 local function authorization(login)
-  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.2.0"'
+  local auth = 'MediaBrowser Client="YaJarvis Music", Device="YaJarvis", DeviceId="' .. device .. '", Version="0.2.1"'
   if login then auth = auth .. ', Token="' .. login.token .. '"' end
   return auth
 end
@@ -53,7 +53,7 @@ end
 -- One outstanding POST per login. Each listen holds at most one unsent
 -- position, even when the server is slower than the player controls.
 local reports, listen, reported = {}, nil, false
-local saved_playback, dirty, retry_write, next_save
+local saved_playback, saved_pause, dirty, retry_write, next_save
 
 local function deliver(outbox)
   local entry = outbox[1]
@@ -200,6 +200,9 @@ local function load_playback(data)
     assert(data.order[data.index]==recent[1].ID)
   end
   history, saved_playback = recent, data
+  -- YaJarvis routes voice controls only to an active player. Expose the
+  -- validated local track as paused until the first explicit transport action.
+  if data.order then saved_pause = data end
 end
 
 local function discard_playback()
@@ -209,6 +212,7 @@ end
 
 local function reset(message, detached)
   report_position(message and "error" or "stop")
+  saved_pause = nil
   if not detached then jarvis.audio.stop() end
   covers = {}
   current, generation, paused, offset, position = nil, nil, false, 0, 0
@@ -755,6 +759,7 @@ local function start(t, at, continuing)
   local ok, r = pcall(jarvis.audio.play, url, {duration=math.max(0, t.Duration-at)})
   if not ok or not r.ok then error("Не удалось открыть аудиопоток Jellyfin.", 0) end
   if not continuing then report_position("stop") end
+  saved_pause = nil
   current, generation, paused, offset, position, failure = t, r.generation, false, at, at, ""
   dirty = true
   if continuing then
@@ -888,6 +893,12 @@ local function with_art(t, art)
 end
 
 local function state(for_panel)
+  if saved_pause then
+    local t = history[1]
+    return {active=true, paused=true, playing=false, cur=t, pos=saved_pause.ms/1000,
+            dur=t.Duration, ["repeat"]=saved_pause.mode=="one",
+            status="На паузе "..t.Author.." — "..t.Title}
+  end
   local status = failure ~= "" and failure or "Сейчас ничего не играет"
   if current then status = (paused and "На паузе " or "Играет ") .. current.Author .. " — " .. current.Title end
   -- YaJarvis saves cur.Art in its history file. Keep HTTP links and JPEGs out
@@ -940,6 +951,11 @@ local function snapshot()
   s.queue = #queue
   s.liked, s.liked_ids, s.can_like = current and liked[current.ID] or false, array(ids), true
   s.can_reorder, s.repeat_mode = true, mode
+  if saved_pause then
+    s.queue = #saved_pause.order-saved_pause.index
+    s.repeat_mode, s.can_reorder = saved_pause.mode, false
+    s.liked = liked[s.cur.ID] == true
+  end
   return s
 end
 
@@ -995,6 +1011,18 @@ local function queue_edit(op, a)
   return true
 end
 
+-- A named play request goes through the shared player even on a cold
+-- start, before the core has requested the first snapshot from this plugin.
+local function resume_request(op, a)
+  if op=="resume" or op=="resume_saved" then return true end
+  if op~="play" or a.queue==true or str(a.id)~="" then return false end
+  if saved_pause and a.autoplay==true then return true end
+  local q = clean(a.query):gsub("^джарвис ", ""):gsub("^включи ", ""):gsub("^запусти ", "")
+  if saved_pause and (q=="продолжи" or q=="продолжим") then return true end
+  return q=="сохраненную очередь" or q=="сохранённую очередь"
+    or q=="продолжи музыку" or q=="продолжим музыку"
+end
+
 local function run(op, a)
   if op == "state" or op == "status" then return state() end
   if op == "snapshot" then return snapshot() end
@@ -1005,6 +1033,11 @@ local function run(op, a)
   if op == "search" then
     return {items=array(select_tracks(op,a))}
   end
+  if resume_request(op,a) then
+    if not current then return restore() end
+    if paused then return start(current, position, true) end
+    return current
+  end
   if op == "play" or op == "play_id" or op == "play_album" or op == "play_liked"
     or op == "play_playlist" or op == "enqueue" then return play(op,a) end
   if op == "stop" then
@@ -1013,17 +1046,13 @@ local function run(op, a)
     return state()
   end
   if op == "like" then
-    local key = id(str(a.id) ~= "" and a.id or current and current.ID)
+    local key = id(str(a.id) ~= "" and a.id or current and current.ID or saved_pause and history[1].ID)
     local enable = a.liked ~= false
     request("/UserFavoriteItems/" .. key, {}, enable and "POST" or "DELETE")
     liked[key] = enable or nil
     return enable
   end
-  if op == "resume_saved" or op == "resume" then
-    if not current then return restore() end
-    if paused then return start(current, position, true) end
-    return current
-  end
+  if saved_pause and op=="pause" then return state() end
   if not current then error("Сейчас в Jellyfin ничего не играет.", 0) end
   if op == "pause" then
     if not paused then
@@ -1097,7 +1126,7 @@ end
 
 local function panel_action(req)
   if req.action == "forget-queue" then
-    if current then reset() end
+    if current or saved_pause then reset() end
     mode = "off"
     checkpoint("finished")
     if retry_write then return {message="Не удалось удалить сохранённую очередь. Попробуйте ещё раз."} end
@@ -1144,6 +1173,12 @@ return {
     local ok, result = pcall(run, req.op, type(req.args)=="table" and req.args or {})
     flush_playback()
     warm_covers()
+    -- Browsing an unselected provider must not displace another paused source.
+    if saved_pause and (req.op=="library" or req.op=="search" or req.op=="playlist_items"
+      or req.op=="playlist_tracks" or req.op=="like") then
+      if ok then return {value=result} end
+      return {error=tostring(result)}
+    end
     if not ok then return {state=state(), error=tostring(result)} end
     return {state=state(), value=result}
   end

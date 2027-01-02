@@ -1,4 +1,4 @@
-// Offline test adapter. release.py inserts the two YaJarvis routing blocks.
+// Offline test adapter. release.py inserts the YaJarvis routing and resume checks.
 // The Lua process handles the commands and reports the active audio source.
 use std::{future::Future, io::{BufRead, BufReader, Write}, process::{Command, Stdio},
           sync::Mutex, task::{Context, Poll, Waker}, time::Duration};
@@ -35,6 +35,17 @@ impl Alice { fn playing(&self) -> bool { false } }
 enum Value { Null }
 #[derive(Default)]
 struct Remote;
+struct Snapshot { active: bool }
+impl Snapshot {
+    fn state(&self) -> &Self { self }
+    fn voice_resume(&self, text: &str) -> Option<&'static str> {
+        let t = text.to_lowercase();
+        let starts = |s: &[&str]| s.iter().any(|p| t.starts_with(p));
+        let simple = |op, _: &str| Some(op);
+        // VOICE_RESUME
+        None
+    }
+}
 struct Player { active_provider: Mutex<Option<String>>, alice: Mutex<Alice> }
 impl Player {
     fn active_provider_id(&self) -> Option<String> { self.active_provider.lock().unwrap().clone() }
@@ -52,9 +63,19 @@ impl Player {
 }
 fn main() {
     let mut args = std::env::args().skip(1);
-    let child = Command::new(args.next().unwrap()).args(args)
+    let lua = args.next().unwrap();
+    let args: Vec<_> = args.collect();
+    let child = Command::new(lua).args(&args)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     *CHILD.lock().unwrap() = Some(child);
+    if args[1] == "0.2.0" {
+        let old = Snapshot { active: send("legacy", "snapshot") == "paused" };
+        assert_eq!(old.voice_resume("Продолжи музыку"), None);
+        let new = Snapshot { active: send("candidate", "snapshot") == "paused" };
+        assert_eq!(new.voice_resume("Продолжим"), None);
+        let op = new.voice_resume("Продолжи музыку").expect("resume blocked");
+        assert_eq!(send("candidate", op), "playing");
+    }
     let player = Player { active_provider: Mutex::new(None), alice: Mutex::new(Alice) };
     for (id, op) in [("yandex-music","play_id"), ("jellyfin-music","play_liked"),
                      ("jellyfin-music","next"), ("yandex-music","play_id"),
